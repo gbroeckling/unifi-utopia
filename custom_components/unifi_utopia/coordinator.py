@@ -14,6 +14,9 @@ from .const import DOMAIN, STATE_NEW, STATE_QUARANTINED, STATE_TRUSTED, STATE_IG
 from .device_categorizer import categorize_all_clients as categorize_devices, get_category_counts
 from . import usage_report
 from .device_store import DeviceStore
+from .firewall_rules import (
+    blocking_rule, local_only_names, parse_firewall_policies, parse_firewall_rules, rule_for_range,
+)
 from .miners import MinerTracker
 from .port_identify import analyze_dpi_entry
 from .suspicious_traffic import analyze_all_clients
@@ -33,6 +36,7 @@ SECURITY_LOG_EVERY_S = 600       # system-log/all
 TRAFFIC_EVERY_S = 900            # stat/report/hourly.user
 ROGUE_EVERY_S = 1800             # stat/rogueap (Wi-Fi networks around us)
 FLOWS_EVERY_S = 900              # v2 traffic-flows, per watched device
+CONTROLLER_CONFIG_EVERY_S = 300  # firewall rules, reservations (rest/user) and networks
 FLOWS_MAX_DEVICES = 30
 ONVIF_PROBES_PER_PASS = 3
 # Web ports a camera's ONVIF service usually sits on.
@@ -59,6 +63,7 @@ class UniFiUtopiaData:
         hotspots: list[dict[str, Any]] | None = None,
         phone_home: dict[str, dict[str, Any]] | None = None,
         contained: set[str] | None = None,
+        contained_by: dict[str, str] | None = None,
     ) -> None:
         self.clients = clients
         self.devices = devices
@@ -75,6 +80,7 @@ class UniFiUtopiaData:
         self.hotspots = hotspots or []      # camera-looking Wi-Fi networks nearby
         self.phone_home = phone_home or {}  # mac → summarize_flows() of its logged flows
         self.contained = contained or set() # macs meant to be off the internet
+        self.contained_by = contained_by or {}  # mac → the controller rule that cuts it off
         self._watched: set[str] = set()
         from .insights import events_by_mac
         self._security_by_mac = events_by_mac(self.security)
@@ -255,6 +261,7 @@ class UniFiUtopiaData:
             "phone_home": self.phone_home.get(mac_lower),
             "watched": mac_lower in self.phone_home or mac_lower in self._watched,
             "containment": containment_status(self.phone_home.get(mac_lower), mac_lower in self.contained),
+            "contained_by": self.contained_by.get(mac_lower, ""),
             "ip_history": self.store.get_ip_history(mac),
             "manual_category": self.store.get_manual_category(mac),
             "suggested_category": self.store.get_suggestion(mac),
@@ -355,6 +362,15 @@ class UniFiUtopiaCoordinator(DataUpdateCoordinator[UniFiUtopiaData]):
         self._flows: dict[str, dict[str, Any] | None] = {}
         self._leak_announced: dict[str, float] = {}
         self.local_net: Any = None   # set by __init__ once it exists
+        self.mover: Any = None       # device_move.Mover, set by __init__
+        # What the controller is set up with, refreshed every CONTROLLER_CONFIG_EVERY_S.
+        self.users: list[dict[str, Any]] = []        # rest/user: every known client, with its reservation
+        self.networks: list[dict[str, Any]] = []
+        self.firewall_raw: list[dict[str, Any]] = []
+        self.firewall: list[Any] = []                # firewall_rules.Rule, in the order the controller runs them
+        self.range_rule: dict[str, Any] | None = None  # the rule that cuts the local-only range off
+        self.zone_based = False
+        self._policies_supported = True
         self._events_supported = True  # stat/event is gone on newer UniFi Network
 
     def _schedule_onvif(self, clients: list[dict[str, Any]], now_ts: float) -> None:
@@ -444,11 +460,17 @@ class UniFiUtopiaCoordinator(DataUpdateCoordinator[UniFiUtopiaData]):
         # disk on every poll.
         self.store.schedule_save()
 
+        # What cuts devices off the internet, before anything judges them.
+        await self._refresh_controller_config(now_ts, clients, now_iso)
+        contained, contained_by = self._contained_macs(clients)
+
         # Run suspicious-traffic analysis on every client.
         suspicion = analyze_all_clients(
             clients,
             now_ts=now_ts,
             store_get_state=self.store.get_state,
+            contained=contained,
+            local_prefix=self.local_prefix,
         )
 
         # Pull IDS/IPS events, health, and DPI (best-effort, don't fail the poll).
@@ -552,7 +574,6 @@ class UniFiUtopiaCoordinator(DataUpdateCoordinator[UniFiUtopiaData]):
             _LOGGER.debug("Miner tracker update failed", exc_info=True)
 
         usage_report.record_poll(time.monotonic() - started, ok=True)
-        contained = self._contained_macs(clients)
         watched = self._watched_macs(clients, categories, contained)
         await self._refresh_slow_sources(now_ts, watched)
         data = UniFiUtopiaData(
@@ -570,6 +591,7 @@ class UniFiUtopiaCoordinator(DataUpdateCoordinator[UniFiUtopiaData]):
             traffic=hourly_series(self._traffic_rows),
             phone_home={m: s for m, s in self._flows.items() if s},
             contained=contained,
+            contained_by=contained_by,
         )
         data._watched = set(watched)
         # Hotspots need to know which clients are cameras, so they come after.
@@ -579,7 +601,73 @@ class UniFiUtopiaCoordinator(DataUpdateCoordinator[UniFiUtopiaData]):
         await self._announce_new_cameras(data)
         self._announce_new_devices(data, new_macs)
         self._announce_leaks(data, now_ts)
+        if self.mover is not None:
+            try:
+                await self.mover.on_poll(data)
+            except Exception:  # a move's upkeep never fails the poll
+                _LOGGER.debug("Move upkeep failed", exc_info=True)
         return data
+
+    @property
+    def local_prefix(self) -> str:
+        return self.local_net.subnet if self.local_net else "192.168.2"
+
+    @property
+    def local_cidr(self) -> str:
+        return self.local_net.cidr if self.local_net else "192.168.2.0/24"
+
+    @property
+    def ours_rule_names(self) -> set[str]:
+        """Lower-case names of controller rules that keep devices local-only."""
+        return local_only_names(self.firewall, self.local_cidr)
+
+    def cut_off_by(self, mac: str, ip: str, network_id: str = "") -> str:
+        """Name of the controller firewall rule that cuts this device off the
+        internet ("" if none does)."""
+        rule = blocking_rule(self.firewall, ip, mac, network_id)
+        return (rule.name or "a firewall rule") if rule else ""
+
+    async def _refresh_controller_config(self, now_ts: float, clients: list[dict[str, Any]],
+                                         now_iso: str = "", force: bool = False) -> None:
+        """Firewall rules (legacy and zone-based), reservations and networks.
+        Failures keep the last good copy; the poll goes on."""
+        if not force and now_ts - self._fetched_at.get("config", 0) < CONTROLLER_CONFIG_EVERY_S:
+            return
+        self._fetched_at["config"] = now_ts
+        try:
+            raw = await self.api.get_firewall_rules()
+            try:
+                groups = await self.api.get_firewall_groups()
+            except UniFiApiError:
+                groups = []
+            rules = parse_firewall_rules(raw, groups)
+            zone = []
+            if self._policies_supported:
+                try:
+                    policies = await self.api.get_firewall_policies()
+                    if policies:
+                        zone = parse_firewall_policies(policies, await self.api.get_firewall_zones())
+                except UniFiApiError as err:
+                    if str(err).startswith("404"):
+                        self._policies_supported = False
+            self.firewall_raw = raw
+            self.zone_based = bool(zone)
+            # A controller runs one or the other; once it's on zones, its policies decide.
+            self.firewall = zone or rules
+            self.range_rule = rule_for_range(self.firewall, self.local_cidr)
+        except Exception:
+            _LOGGER.debug("Could not read the firewall rules", exc_info=True)
+        try:
+            self.users = await self.api.get_all_users()
+            self.networks = await self.api.get_networks()
+        except Exception:
+            _LOGGER.debug("Could not read reservations and networks", exc_info=True)
+            return
+        if self.local_net is not None and self.users:
+            changes = await self.local_net.sync_with_controller(self.users, clients, now_iso)
+            for c in changes:
+                _LOGGER.info("Local-only assignment for %s follows the controller: %s, not %s",
+                             c["mac"], c["controller_ip"], c["utopia_ip"])
 
     def _announce_leaks(self, data: UniFiUtopiaData, now_ts: float) -> None:
         """Fire unifi_utopia_containment_failed (at most daily per device)
@@ -598,14 +686,22 @@ class UniFiUtopiaCoordinator(DataUpdateCoordinator[UniFiUtopiaData]):
                 "destinations": [d["host"] for d in ph.get("top_destinations", [])][:5],
             })
 
-    def _contained_macs(self, clients: list[dict[str, Any]]) -> set[str]:
+    def _contained_macs(self, clients: list[dict[str, Any]]) -> tuple[set[str], dict[str, str]]:
         """Devices that are supposed to be off the internet: local-only,
-        quarantined, or blocked on the controller."""
+        quarantined, blocked on the controller, or cut off by one of the
+        controller's own firewall rules (a range rule for 192.168.2.0/24, say).
+        Also returns mac → the name of that firewall rule."""
         out = {m.lower() for m in (self.local_net.assignments if self.local_net else {})}
         out |= {m.lower() for m in self.store.get_devices_by_state(STATE_QUARANTINED)}
         out |= {c.get("mac", "").lower() for c in clients if c.get("blocked")}
         out |= self.store.auto_blocked_macs()
-        return out
+        by_rule = {}
+        for c in clients:
+            mac = c.get("mac", "").lower()
+            name = self.cut_off_by(mac, c.get("ip", ""), c.get("network_id", "")) if mac else ""
+            if name:
+                by_rule[mac] = name
+        return out | set(by_rule), by_rule
 
     def _watched_macs(self, clients, categories, contained: set[str]) -> list[str]:
         """Who gets their traffic flows read: contained devices first (that's
@@ -636,7 +732,7 @@ class UniFiUtopiaCoordinator(DataUpdateCoordinator[UniFiUtopiaData]):
                 _LOGGER.debug("Could not fetch %s", name, exc_info=True)
 
         async def sec() -> None:
-            self._security = security_events(await self.api.get_system_log(24))
+            self._security = security_events(await self.api.get_system_log(24), self.ours_rule_names)
 
         async def traffic() -> None:
             self._traffic_rows = await self.api.get_hourly_traffic(25)
@@ -651,7 +747,8 @@ class UniFiUtopiaCoordinator(DataUpdateCoordinator[UniFiUtopiaData]):
             fresh = {}
             for mac in watched or []:
                 try:
-                    fresh[mac] = summarize_flows(await self.api.get_traffic_flows([mac], 24, max_pages=1))
+                    fresh[mac] = summarize_flows(await self.api.get_traffic_flows([mac], 24, max_pages=1),
+                                                 self.ours_rule_names)
                 except Exception:
                     _LOGGER.debug("Could not fetch flows for %s", mac, exc_info=True)
                     fresh[mac] = self._flows.get(mac)

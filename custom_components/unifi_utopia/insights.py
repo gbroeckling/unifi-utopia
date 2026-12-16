@@ -24,7 +24,15 @@ def _fill(template: str, params: dict[str, Any]) -> str:
     return re.sub(r"\{([A-Z_]+)\}", sub, template or "")
 
 
-def security_events(log: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def is_our_rule(name: str, ours: set[str] | frozenset[str] = frozenset()) -> bool:
+    """A rule that keeps devices local-only: one of our "UB: <mac> local-only"
+    rules, or one of *ours* (lower-case names, e.g. the controller's range
+    rule, see firewall_rules.local_only_names)."""
+    name = str(name or "").lower()
+    return name.startswith("ub:") or name in ours
+
+
+def security_events(log: list[dict[str, Any]], ours: set[str] | frozenset[str] = frozenset()) -> list[dict[str, Any]]:
     """SECURITY entries from system-log/all, in the old stat/event shape
     (key/msg/time/src_ip/dst_ip/catname/inner_alert_severity) plus the MAC,
     so the threat sensor and panel keep working."""
@@ -48,9 +56,9 @@ def security_events(log: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "rule": (params.get("TRIGGER") or {}).get("name", ""),
             "source": "system_log",
         })
-        # Blocked by one of our own "UB: <mac> local-only" rules: that's the
-        # containment working, not a threat.
-        out[-1]["ours"] = out[-1]["rule"].lower().startswith("ub:")
+        # Blocked by a rule that keeps devices local-only (ours or the
+        # controller's range rule): that's the containment working, not a threat.
+        out[-1]["ours"] = is_our_rule(out[-1]["rule"], ours)
     out.sort(key=lambda x: x.get("time") or 0, reverse=True)
     return out
 
@@ -219,7 +227,8 @@ def _cloud_of(host: str) -> str | None:
     return None
 
 
-def summarize_flows(flows: list[dict[str, Any]]) -> dict[str, Any] | None:
+def summarize_flows(flows: list[dict[str, Any]],
+                    our_rules: set[str] | frozenset[str] = frozenset()) -> dict[str, Any] | None:
     """One device's logged flows -> what it tried to reach and what stopped it."""
     if not flows:
         return None
@@ -257,7 +266,7 @@ def summarize_flows(flows: list[dict[str, Any]]) -> dict[str, Any] | None:
             label = PUBLIC_DNS.get(host) or PUBLIC_DNS.get(d.get("ip") or "") or f"DNS server {d.get('ip') or host}"
             dns[label] = dns.get(label, 0) + n
         ports_by_host.setdefault(d.get("ip") or host, set()).add(d.get("port"))
-        if any(str(p.get("name", "")).lower().startswith("ub:") for p in f.get("policies") or []):
+        if any(is_our_rule(p.get("name", ""), our_rules) for p in f.get("policies") or []):
             ours += n
         if f.get("time"):
             times.append(int(f["time"]))

@@ -502,7 +502,9 @@ async def ws_get_recommendations(
     # Network-wide recommendations.
     fw_exists = False
     if local_net:
-        fw_status = await local_net.get_firewall_status(entry["api"])
+        coord = entry["coordinator"]
+        fw_status = await local_net.get_firewall_status(
+            entry["api"], coord.range_rule, lambda mac, ip: bool(coord.cut_off_by(mac, ip)))
         # "enabled" is only present once devices are assigned; it means every
         # assigned device has its block rule.
         fw_exists = fw_status.get("enabled", True)

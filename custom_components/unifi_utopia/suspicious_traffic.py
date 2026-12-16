@@ -55,8 +55,13 @@ def analyze_client(
     *,
     now_ts: float,
     store_state: str = "new",
+    contained: bool = False,
+    local_prefix: str = "192.168.2",
 ) -> dict[str, Any]:
     """Return a suspicion report for a single client.
+
+    *contained* says the device is cut off from the internet (a range rule,
+    its own rule, quarantine...), see the coordinator's _contained_macs.
 
     Returns a dict with:
         score       int   – cumulative suspicion score
@@ -151,12 +156,13 @@ def analyze_client(
         score += 2
         flags.append(f"Camera with high outbound traffic ({mb:.0f} MB)")
 
-    # 13. Camera on non-isolated network (not on IoT/camera VLAN)
-    if camera and not is_guest:
-        net_lower = network.lower()
-        if "iot" not in net_lower and "camera" not in net_lower and "isolated" not in net_lower:
-            score += 1
-            flags.append("Camera on main network (not isolated to IoT/camera VLAN)")
+    # 13. Camera that can reach the internet. Goes by what cuts it off and by
+    # its address, not the network's name: on the one flat network the guide
+    # recommends, every camera is on a network called whatever the LAN is.
+    ip = client.get("ip") or ""
+    if camera and not is_guest and not contained and not ip.startswith(f"{local_prefix}."):
+        score += 1
+        flags.append("Camera can reach the internet (not local-only)")
 
     # Determine threat level
     if score >= 6:
@@ -181,10 +187,13 @@ def analyze_all_clients(
     *,
     now_ts: float,
     store_get_state: Any = None,
+    contained: set[str] | None = None,
+    local_prefix: str = "192.168.2",
 ) -> dict[str, dict[str, Any]]:
     """Analyze all clients and return a dict keyed by MAC.
 
     *store_get_state* should be a callable(mac) -> state string, or None.
+    *contained* is the set of MACs cut off from the internet.
     """
     results: dict[str, dict[str, Any]] = {}
     for client in clients:
@@ -192,5 +201,6 @@ def analyze_all_clients(
         if not mac:
             continue
         state = store_get_state(mac) if store_get_state else "new"
-        results[mac] = analyze_client(client, now_ts=now_ts, store_state=state)
+        results[mac] = analyze_client(client, now_ts=now_ts, store_state=state,
+                                      contained=mac in (contained or ()), local_prefix=local_prefix)
     return results

@@ -275,7 +275,9 @@ def generate_recommendations(
 
     # ── 2. Camera on main network ────────────────────────────────────
 
-    if is_camera and ip and not ip.startswith(f"{local_prefix}."):
+    # Goes by what cuts it off and its address (like suspicion flag 13), not
+    # the network's name.
+    if is_camera and ip and not ip.startswith(f"{local_prefix}.") and not device.get("containment"):
         recs.append({
             "priority": PRIORITY_HIGH,
             "priority_label": PRIORITY_LABELS[PRIORITY_HIGH],
@@ -553,7 +555,8 @@ def generate_network_recommendations(
         })
 
     cameras = [d for d in devices if d.get("is_camera")]
-    cameras_on_main = [d for d in cameras if not d.get("ip", "").startswith(f"{local_prefix}.")]
+    cameras_on_main = [d for d in cameras
+                       if not d.get("ip", "").startswith(f"{local_prefix}.") and not d.get("containment")]
     new_count = sum(1 for d in devices if d.get("state") == "new")
     telnet_devices = [d for d in devices if 23 in (d.get("scan_result", {}).get("open_ports", []))]
 

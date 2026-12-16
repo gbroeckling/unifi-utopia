@@ -18,8 +18,11 @@ from .const import (
     API_DEVICES,
     API_EVENTS,
     API_DPI,
+    API_FIREWALL_GROUPS,
+    API_FIREWALL_POLICIES,
     API_FIREWALL_RULE,
     API_FIREWALL_RULES,
+    API_FIREWALL_ZONES,
     API_HEALTH,
     API_LOGIN,
     API_NETWORKS,
@@ -359,6 +362,18 @@ class UniFiApi:
     async def get_firewall_rules(self) -> list[dict[str, Any]]:
         """Return all firewall rules."""
         return await self._request("GET", API_FIREWALL_RULES)
+
+    async def get_firewall_groups(self) -> list[dict[str, Any]]:
+        """Address and port groups the firewall rules can refer to."""
+        return await self._request("GET", API_FIREWALL_GROUPS)
+
+    async def get_firewall_policies(self) -> list[dict[str, Any]]:
+        """Zone-based firewall policies (empty on a legacy firewall)."""
+        return await self._request("GET", API_FIREWALL_POLICIES)
+
+    async def get_firewall_zones(self) -> list[dict[str, Any]]:
+        """Zone-based firewall zones (empty on a legacy firewall)."""
+        return await self._request("GET", API_FIREWALL_ZONES)
 
     async def create_firewall_rule(self, rule: dict[str, Any]) -> dict[str, Any]:
         """Create a new firewall rule.
