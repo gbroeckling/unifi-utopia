@@ -6,7 +6,7 @@
  * Manual device identification tool for unknowns.
  */
 
-const VERSION = "0.3.61";
+const VERSION = "0.4.4";
 const SIDEBAR_THRESHOLD = 5;
 
 // Everything the panel renders goes through innerHTML, and a lot of it comes
@@ -1105,16 +1105,18 @@ class UniFiUtopiaPanel extends HTMLElement {
     const blocked = [];           // Quarantined / blocked on controller
     const unreviewed = [];        // State=new, no decision yet
 
+    // Local only: assigned by Utopia, or cut off by a controller rule (the range rule).
+    const isLocal = c => assignedMacs.has(c.mac.toLowerCase()) || !!c.contained_by;
     clients.forEach(c => {
       if (c.blocked || c.state === "quarantined") blocked.push(c);
-      else if (assignedMacs.has(c.mac.toLowerCase())) localOnly.push(c);
+      else if (isLocal(c)) localOnly.push(c);
       else if (c.state === "new") unreviewed.push(c);
       else internetAccess.push(c);
     });
 
     // Cameras on main network (not local-only, not blocked).
     const camerasExposed = clients.filter(c =>
-      c.is_camera && !assignedMacs.has(c.mac.toLowerCase()) && !c.blocked && c.state !== "quarantined"
+      c.is_camera && !isLocal(c) && !c.containment && !c.blocked && c.state !== "quarantined"
     );
 
     // Risk summary.
@@ -1147,10 +1149,10 @@ class UniFiUtopiaPanel extends HTMLElement {
       <div class="card">
         <h2>Internet Blocking</h2>
         <table class="info-table">
-          <tr><td>Method</td><td><span class="badge ok">Per-device traffic rules</span></td></tr>
-          <tr><td>Status</td><td>${fw.blocked_count ? `<span class="badge ok">${fw.blocked_count}/${fw.total_devices} devices blocked</span>` : fw.total_devices ? '<span class="badge warn">Devices assigned but rules pending</span>' : '<span class="badge ok">No devices assigned yet</span>'}</td></tr>
+          <tr><td>Method</td><td><span class="badge ok">${ln.range_rule ? `Range rule: ${ln.range_rule.name || ln.range_rule.cidr}` : "Per-device traffic rules"}</span></td></tr>
+          <tr><td>Status</td><td>${ln.range_rule ? `<span class="badge ok">${(ln.range_rule.covered || []).length} devices cut off</span>` : fw.blocked_count ? `<span class="badge ok">${fw.blocked_count}/${fw.total_devices} devices blocked</span>` : fw.total_devices ? '<span class="badge warn">Devices assigned but rules pending</span>' : '<span class="badge ok">No devices assigned yet</span>'}</td></tr>
         </table>
-        <p style="margin-top:6px;font-size:11px;color:var(--secondary-text-color)">Internet access is blocked per-device automatically when you assign a device to Local Only. Each device gets its own traffic rule on the UCG Max.</p>
+        <p style="margin-top:6px;font-size:11px;color:var(--secondary-text-color)">${ln.range_rule ? `Your controller's rule cuts all of ${ln.range_rule.cidr} off from the internet. Devices outside it that Utopia assigns get a traffic rule of their own.` : "Internet access is blocked per-device automatically when you assign a device to Local Only. Each device gets its own traffic rule on the UCG Max."}</p>
       </div>
 
       <div class="card">
