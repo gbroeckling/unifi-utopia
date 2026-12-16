@@ -14,9 +14,10 @@ UniFi Utopia understands a local-only range rule, and moves problem devices into
 - A device already in the range is never moved. A device with a reservation in the range moves to that address.
 - After a move, Utopia checks the controller sees the device on its new address and that it's cut off (the range rule, or a traffic rule of its own when no range rule covers it). The old and new IP are on the page, in a notification and in a new `unifi_utopia_device_moved` event. Blue Iris and other recorders aren't changed: update them to the new IP.
 - If a moved camera can't be reached on its new address, the page says so, with its MAC, the address it should be on and how to reach it.
-- **Put back** restores the old address (on the camera, or its old reservation) and removes a traffic rule the move made. Rules you made are never touched.
+- **Put back** restores the old address (on the camera, or its old reservation) and removes a traffic rule the move made. Rules you made are never touched. If Home Assistant restarts part way through a move, the page says so and Put back undoes what was changed.
 - New addresses skip every reservation on the controller, every address a device is on and the range rule's exceptions. Before, Utopia only counted its own assignments, so it could hand out an address another device had (the IoT range overlaps common WLED reservations).
 - Utopia's own local-only assignments follow the controller: when a reservation was changed there, Utopia takes it and the Local Only page lists the change.
+- **Remove** on the Local Only page only forgets Utopia's own record now. The device's reservation and rules on the controller stay as they are: clearing them could drop it out of the range at its next renewal, or take away a rule Utopia didn't make. Use Put back to undo a move.
 - The "camera on main network" flag and advice go by whether the camera can reach the internet and its address, not by the network's name. On the one flat network the guide recommends, every camera had the flag, even ones in the range.
 - Blocks logged by the range rule count as containment working, not as threats.
 - The Network Access page counts devices the range rule cuts off as local-only, and no longer lists cameras in the range as exposed.
