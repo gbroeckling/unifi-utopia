@@ -4,6 +4,9 @@ No Home Assistant install is needed. The `homeassistant` modules wifi_survey.py 
 import are stand-ins registered before any test imports them, and the integration's package is
 registered bare, so its __init__.py (the whole integration's setup) is not run: wifi_survey.py and
 its own imports are what is tested.
+
+Where pytest-homeassistant-custom-component is installed (for tests_ha), turn its plugin off here, or it
+replaces these stand-ins:  pytest tests -p no:homeassistant
 """
 from __future__ import annotations
 
