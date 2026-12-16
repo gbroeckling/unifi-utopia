@@ -25,6 +25,18 @@ def _has_rule_for(descriptions: list[str], mac: str) -> bool:
     return any(d.startswith(prefix) for d in descriptions)
 
 
+def taken_ips(users: list[dict[str, Any]] | None, clients: list[dict[str, Any]] | None,
+              exceptions: list[dict[str, Any]] | None = None) -> set[str]:
+    """Addresses nobody else may be given: every DHCP reservation on the
+    controller, every address a live client is on, and each single address a
+    range rule makes an exception for (a NAS that needs the internet)."""
+    out = {u.get("fixed_ip", "") for u in users or [] if u.get("use_fixedip") and u.get("fixed_ip")}
+    out |= {c.get("ip", "") for c in clients or [] if c.get("ip")}
+    for e in exceptions or []:
+        out |= {a.strip() for a in str(e.get("address", "")).split(",") if "/" not in a and "-" not in a}
+    return {ip for ip in out if ip}
+
+
 STORAGE_KEY = "unifi_utopia_localnet"
 STORAGE_VERSION = 1
 
@@ -73,6 +85,10 @@ class LocalNetworkManager:
         self._assignments: dict[str, dict[str, Any]] = {}
         self._firewall_rule_id: str | None = None
         self._config: dict[str, Any] = {}
+        # mac → the last move into the range (see device_move.py), kept for Put back.
+        self._moves: dict[str, dict[str, Any]] = {}
+        # Assignments the controller disagreed with, newest first (the controller won).
+        self._drift: list[dict[str, Any]] = []
 
     # ── Persistence ──────────────────────────────────────────────────
 
@@ -83,6 +99,8 @@ class LocalNetworkManager:
             self._firewall_rule_id = data.get("firewall_rule_id")
             # Load user-customized config (subnet, ranges) if present.
             self._config = data.get("config", {})
+            self._moves = data.get("moves", {})
+            self._drift = data.get("drift", [])
         _LOGGER.debug("Local-net: loaded %d assignments", len(self._assignments))
 
     async def async_save(self) -> None:
@@ -90,6 +108,8 @@ class LocalNetworkManager:
             "assignments": self._assignments,
             "firewall_rule_id": self._firewall_rule_id,
             "config": self._config,
+            "moves": self._moves,
+            "drift": self._drift,
         })
 
     # ── Config (user-customizable, defaults to constants above) ──────
@@ -135,19 +155,31 @@ class LocalNetworkManager:
     def get_assignment(self, mac: str) -> dict[str, Any] | None:
         return self._assignments.get(mac.lower())
 
-    def used_ips(self) -> set[int]:
-        """Return all last-octets currently assigned."""
+    @property
+    def moves(self) -> dict[str, dict[str, Any]]:
+        return self._moves
+
+    @property
+    def drift(self) -> list[dict[str, Any]]:
+        return self._drift
+
+    def in_range(self, ip: str) -> bool:
+        """True if *ip* is in the local-only subnet."""
+        return bool(ip) and ip.startswith(self.subnet + ".")
+
+    def used_ips(self, taken: set[str] | None = None) -> set[int]:
+        """Last octets in use: Utopia's own assignments plus *taken*, the
+        addresses the controller has handed out (see taken_ips)."""
         ips = set()
-        for info in self._assignments.values():
-            ip = info.get("ip", "")
-            if ip.startswith(self.subnet + "."):
+        for ip in [info.get("ip", "") for info in self._assignments.values()] + list(taken or ()):
+            if self.in_range(ip):
                 try:
                     ips.add(int(ip.split(".")[-1]))
                 except ValueError:
                     pass
         return ips
 
-    def next_available_ip(self, category: str) -> str | None:
+    def next_available_ip(self, category: str, taken: set[str] | None = None) -> str | None:
         """Pick the next free IP in the category's range.
 
         Waterfall strategy — never returns None until ALL 254 addresses
@@ -158,7 +190,7 @@ class LocalNetworkManager:
              (least-used ranges first)
           4. Sweep the entire .1-.254 space for anything still free
         """
-        used = self.used_ips() | RESERVED
+        used = self.used_ips(taken) | RESERVED
         cat_ranges = self.category_ranges
         own_start, own_end = cat_ranges.get(category, DEFAULT_RANGE)
 
@@ -204,9 +236,9 @@ class LocalNetworkManager:
         _LOGGER.error("All 254 addresses in %s.x are exhausted", self.subnet)
         return None
 
-    def get_range_info(self) -> list[dict[str, Any]]:
+    def get_range_info(self, taken: set[str] | None = None) -> list[dict[str, Any]]:
         """Return IP range info for dashboard display."""
-        used = self.used_ips()
+        used = self.used_ips(taken)
         ranges = []
         for cat, (start, end) in sorted(self.category_ranges.items(), key=lambda x: x[1][0]):
             total = end - start + 1
@@ -229,11 +261,14 @@ class LocalNetworkManager:
         category: str,
         name: str = "",
         store: Any = None,
+        taken: set[str] | None = None,
     ) -> dict[str, Any]:
-        """Assign a local-only IP to a device.
+        """Assign a local-only IP to a device by DHCP reservation.
 
         1. Check for existing reservation and record the change
-        2. Pick next available IP in the category range
+        2. Pick next available IP in the category range, skipping *taken*
+           (see taken_ips). A device already in the range keeps its address:
+           recorders like Blue Iris point at it.
         3. Set a DHCP reservation via the API
         4. Block internet via traffic rule
         5. Store the assignment locally
@@ -245,10 +280,6 @@ class LocalNetworkManager:
         if existing:
             return {"ok": True, "ip": existing["ip"], "already_assigned": True}
 
-        ip = self.next_available_ip(category)
-        if not ip:
-            return {"ok": False, "error": "No available IPs in range"}
-
         # Find the UniFi user record.
         user = await api.get_user_by_mac(mac)
         if not user:
@@ -257,6 +288,19 @@ class LocalNetworkManager:
         user_id = user.get("_id", "")
         if not user_id:
             return {"ok": False, "error": "User record has no ID"}
+
+        here = user.get("last_ip", "") or user.get("ip", "")
+        if self.in_range(here):
+            # Never move a device that's already in the range: only record it.
+            self._assignments[mac] = {"ip": here, "category": category, "name": name, "user_id": user_id,
+                                      "traffic_rule_id": "", "previous_ip": "",
+                                      "had_reservation": bool(user.get("use_fixedip")), "kept": True}
+            await self.async_save()
+            return {"ok": True, "ip": here, "mac": mac, "category": category, "already_local": True}
+
+        ip = self.next_available_ip(category, taken)
+        if not ip:
+            return {"ok": False, "error": "No available IPs in range"}
 
         # Check for existing reservation and record the change.
         old_ip = ""
@@ -334,7 +378,7 @@ class LocalNetworkManager:
     # falls back to legacy firewall rules API. Only ever creates a
     # rule that blocks 192.168.2.0/24 from reaching the internet.
 
-    async def ensure_firewall_rule(self, api: Any) -> dict[str, Any]:
+    async def ensure_firewall_rule(self, api: Any, cut_off: Any = None) -> dict[str, Any]:
         """Verify internet blocking is active for local-only devices.
 
         On the UCG Max, internet blocking is done per-device using v2
@@ -351,8 +395,8 @@ class LocalNetworkManager:
         try:
             rules = await api.get_traffic_rules()
             rule_descs = [r.get("description", "").lower() for r in rules]
-            for mac in self._assignments:
-                if _has_rule_for(rule_descs, mac):
+            for mac, info in self._assignments.items():
+                if _has_rule_for(rule_descs, mac) or (cut_off and cut_off(mac, info.get("ip", ""))):
                     blocked += 1
                 else:
                     missing.append(mac)
@@ -489,27 +533,94 @@ class LocalNetworkManager:
         """Legacy firewall rules — not supported on newer UCG Max."""
         return {"ok": False, "error": "Legacy API not supported on this controller"}
 
-    async def get_firewall_status(self, api: Any) -> dict[str, Any]:
-        """Check internet blocking status for local-only devices."""
-        if not self._assignments:
-            return {"exists": False, "message": "No devices assigned yet"}
-
+    async def get_firewall_status(self, api: Any, range_rule: dict[str, Any] | None = None,
+                                  cut_off: Any = None) -> dict[str, Any]:
+        """Internet blocking for local-only devices: the controller's range
+        rule when it has one (see firewall_rules.rule_for_range), with
+        per-device "UB:" rules as the fallback. *cut_off(mac, ip)* says
+        whether the controller's own rules already cut a device off."""
         blocked_count = 0
         total = len(self._assignments)
+        per_device = 0
         try:
             rules = await api.get_traffic_rules()
             rule_descs = [r.get("description", "").lower() for r in rules]
-            for mac in self._assignments:
-                if _has_rule_for(rule_descs, mac):
+            per_device = sum(1 for d in rule_descs if d.startswith("ub: ") and d.endswith("local-only"))
+            for mac, info in self._assignments.items():
+                if _has_rule_for(rule_descs, mac) or (cut_off and cut_off(mac, info.get("ip", ""))):
                     blocked_count += 1
         except Exception:
             pass
 
+        if range_rule:
+            return {
+                "exists": True,
+                "enabled": blocked_count == total,
+                "blocked_count": blocked_count,
+                "total_devices": total,
+                "per_device_rules": per_device,
+                "name": range_rule.get("name", ""),
+                "api": "range_rule",
+            }
+        if not self._assignments:
+            return {"exists": False, "message": "No devices assigned yet", "per_device_rules": per_device}
         return {
             "exists": blocked_count > 0,
             "enabled": blocked_count == total,
             "blocked_count": blocked_count,
             "total_devices": total,
+            "per_device_rules": per_device,
             "name": f"Per-device internet blocking ({blocked_count}/{total})",
             "api": "v2_per_device",
         }
+
+    async def create_range_rule(self, api: Any, exceptions: list[dict[str, str]]) -> dict[str, Any]:
+        """Create the range rule on a legacy-firewall controller: an accept
+        for each exception ({ip, name}), then a drop for the local-only
+        subnet below them, all from rule_index 20000 up."""
+        from .firewall_rules import parse_firewall_rules, range_rule_payloads, rule_for_range
+        try:
+            existing = await api.get_firewall_rules()
+        except Exception as err:
+            return {"ok": False, "error": f"Could not read the firewall rules: {err}"}
+        if rule_for_range(parse_firewall_rules(existing), self.cidr):
+            return {"ok": False, "error": f"The controller already has a rule for {self.cidr}"}
+        bad = [e.get("ip", "") for e in exceptions if not self.in_range(e.get("ip", ""))]
+        if bad:
+            return {"ok": False, "error": f"Not in {self.cidr}: {', '.join(bad)}"}
+        made = []
+        for rule in range_rule_payloads(existing, self.cidr, exceptions):
+            try:
+                res = await api.create_firewall_rule(rule)
+            except Exception as err:
+                # The exceptions go first, so a failure leaves nothing cut off.
+                return {"ok": False, "error": str(err), "rules": made}
+            made.append({"name": rule["name"], "rule_index": rule["rule_index"],
+                         "id": (res or {}).get("_id", "") if isinstance(res, dict) else ""})
+        _LOGGER.info("Created the local-only range rule for %s (%d rules)", self.cidr, len(made))
+        return {"ok": True, "rules": made}
+
+    async def sync_with_controller(self, users: list[dict[str, Any]], clients: list[dict[str, Any]],
+                             now_iso: str = "") -> list[dict[str, Any]]:
+        """Keep the stored assignments in line with the controller, which
+        wins: an assignment takes the device's reservation, or the address
+        it's live on when it has none. Each change is kept (newest first) so
+        the panel can show it. Returns this call's changes."""
+        by_mac = {str(u.get("mac", "")).lower(): u for u in users or []}
+        live = {str(c.get("mac", "")).lower(): c.get("ip", "") for c in clients or []}
+        changes = []
+        for mac, info in self._assignments.items():
+            user = by_mac.get(mac)
+            if user is None:
+                continue
+            reserved = user.get("fixed_ip", "") if user.get("use_fixedip") else ""
+            actual = reserved or live.get(mac, "")
+            if actual and actual != info.get("ip"):
+                changes.append({"mac": mac, "name": info.get("name") or user.get("name") or user.get("hostname") or "",
+                                "utopia_ip": info.get("ip", ""), "controller_ip": actual,
+                                "reservation": reserved, "at": now_iso})
+                info["ip"] = actual
+        if changes:
+            self._drift = (changes + self._drift)[:20]
+            await self.async_save()
+        return changes
