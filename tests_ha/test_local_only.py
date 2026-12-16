@@ -57,6 +57,9 @@ def controller(hass, tmp_path):
             {"mac": NAS, "ip": "192.168.2.245", "hostname": "UNAS-2", "oui": "Ubiquiti", "is_wired": True},
             {"mac": CAM_OUT, "ip": "192.168.1.60", "hostname": "IPC", "oui": "Hikvision", "is_wired": True},
             {"mac": PLUG, "ip": "192.168.3.40", "hostname": "SmartLife-plug", "oui": "Tuya", "is_wired": False},
+            # In the range, but with a global IPv6 address the IPv4 rule doesn't stop.
+            {"mac": "aa:00:00:00:00:66", "ip": "192.168.2.66", "hostname": "esp-v6", "oui": "Espressif",
+             "is_wired": False, "ipv6_addresses": ["fe80::1", "2001:db8::66"]},
         ],
         "users": [
             {"_id": "u-in", "mac": CAM_IN, "use_fixedip": True, "fixed_ip": "192.168.2.80"},

@@ -64,8 +64,9 @@ class Rule:
         return any(addr in net for net in self.nets) or any(a <= n <= b for a, b in self.ranges)
 
     def is_range(self) -> bool:
-        """Covers more than one address (a subnet, a range or a whole network)."""
-        return bool(self.network_ids or self.ranges or any(net.num_addresses > 1 for net in self.nets))
+        """Covers more than one address (everyone, a subnet, a range or a whole network)."""
+        return bool(self.any_source or self.network_ids or self.ranges
+                    or any(net.num_addresses > 1 for net in self.nets))
 
     def addresses(self) -> str:
         """The source as the controller shows it: '192.168.2.0/24', '192.168.2.245'..."""
@@ -163,9 +164,12 @@ def parse_firewall_rules(rules: list[dict[str, Any]], groups: list[dict[str, Any
             else:
                 readable = False     # ADDRv4: the network's own gateway address only
         if not readable:
-            # An address we can't read (IPv6, a name...): never let it stand
-            # for "everyone", and never count it as cutting anyone off.
+            # An address or group we can't read (IPv6, a group we don't have...):
+            # a drop never counts as cutting anyone off; an accept might be an
+            # exception for anyone, so it counts as one for everyone.
             rule.whole = False
+            if action == "accept":
+                rule.any_source = True
         elif not (rule.nets or rule.ranges or rule.macs or rule.network_ids):
             rule.any_source = True
         port = r.get("dst_port") or ""
@@ -221,7 +225,7 @@ def parse_firewall_policies(policies: list[dict[str, Any]], zones: list[dict[str
         else:
             readable = False
         if not readable:
-            rule.any_source = False
+            rule.any_source = action == "accept"     # see parse_firewall_rules
             rule.whole = False
         schedule = (p.get("schedule") or {}).get("mode", "ALWAYS")
         rule.whole = rule.whole and (
@@ -285,7 +289,8 @@ def rule_for_range(rules: list[Rule], cidr: str) -> dict[str, Any] | None:
     lo, hi = int(local.network_address), int(local.broadcast_address)
     for r in range_rules(rules):
         rule = r["_rule"]
-        if any(local.subnet_of(n) for n in rule.nets) or any(a <= lo and hi <= b for a, b in rule.ranges):
+        if (rule.any_source and rule.zone_networks is None) or any(local.subnet_of(n) for n in rule.nets) \
+                or any(a <= lo and hi <= b for a, b in rule.ranges):
             return r
     return None
 

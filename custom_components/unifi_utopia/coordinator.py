@@ -627,10 +627,15 @@ class UniFiUtopiaCoordinator(DataUpdateCoordinator[UniFiUtopiaData]):
         """Lower-case names of controller rules that keep devices local-only."""
         return local_only_names(self.firewall, self.local_cidr)
 
-    def cut_off_by(self, mac: str, ip: str, network_id: str = "", ipv6: list[str] | None = None) -> str:
+    def cut_off_by(self, mac: str, ip: str, network_id: str | None = None, ipv6: list[str] | None = None) -> str:
         """Name of the controller firewall rule that cuts this device off the
         internet ("" if none does). A device with a global IPv6 address isn't
-        cut off by a rule for its IPv4 address."""
+        cut off by a rule for its IPv4 address. The network and IPv6
+        addresses come from the client's own record when not given."""
+        if network_id is None or ipv6 is None:
+            client = self.data.client_by_mac(mac) if self.data and mac else None
+            network_id = (client or {}).get("network_id", "") if network_id is None else network_id
+            ipv6 = (client or {}).get("ipv6_addresses") or [] if ipv6 is None else ipv6
         if any(_global_v6(a) for a in ipv6 or []):
             return ""
         rule = blocking_rule(self.firewall, ip, mac, network_id)
@@ -711,7 +716,8 @@ class UniFiUtopiaCoordinator(DataUpdateCoordinator[UniFiUtopiaData]):
         by_rule = {}
         for c in clients:
             mac = c.get("mac", "").lower()
-            name = self.cut_off_by(mac, c.get("ip", ""), c.get("network_id", ""), c.get("ipv6_addresses")) if mac else ""
+            name = self.cut_off_by(mac, c.get("ip", ""), c.get("network_id", ""), c.get("ipv6_addresses") or []) \
+                if mac else ""
             if name:
                 by_rule[mac] = name
         return out | set(by_rule), by_rule

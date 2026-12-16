@@ -184,3 +184,14 @@ def test_new_rules_use_free_indexes_from_20000_with_exceptions_above_the_drop():
     found = rule_for_range(parse_firewall_rules(made), "192.168.2.0/24")
     assert found["exceptions"][0]["address"] == "192.168.2.245"
     assert blocking_rule(parse_firewall_rules(made), "192.168.2.245") is None
+
+
+def test_an_accept_we_cant_read_counts_as_an_exception_for_everyone():
+    rules = parse_firewall_rules([legacy(20000, "accept", src_firewallgroup_ids=["missing"]),
+                                  legacy(20001, "drop", "192.168.2.0/24")])
+    assert blocking_rule(rules, "192.168.2.80") is None
+
+
+def test_a_drop_for_everyone_covers_the_range():
+    rules = parse_firewall_rules([legacy(20000, "drop", "")])
+    assert rule_for_range(rules, "192.168.2.0/24")["rule_index"] == 20000

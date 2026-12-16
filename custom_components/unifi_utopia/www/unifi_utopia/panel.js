@@ -189,7 +189,8 @@ class UniFiUtopiaPanel extends HTMLElement {
     (m.querySelector("#lnUser") || mv).focus();
     mv.addEventListener("click", async () => {
       const u = m.querySelector("#lnUser"), pw = m.querySelector("#lnPass");
-      const args = { mac };
+      // The address approved here: the move is refused if another one took it meanwhile.
+      const args = { mac, target_ip: _plain(p.target_ip || "") };
       if (u) {
         if (!u.value.trim()) { err.textContent = "Enter the camera's username."; u.focus(); return; }
         args.username = u.value.trim(); args.password = pw ? pw.value : "";

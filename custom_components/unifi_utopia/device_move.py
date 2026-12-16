@@ -75,25 +75,35 @@ class Logins:
         from homeassistant.helpers.storage import Store
         self._store = Store(hass, 1, LOGIN_STORE_KEY)
         self._logins: dict[str, dict[str, str]] = {}
-        # Cameras whose DVRIP (port 34567) refused the saved login: never tried
-        # again with it, they lock you out after a few.
-        self._dvrip_refused: set[str] = set()
+        # mac → a hash of the login its DVRIP (port 34567) refused: that login
+        # is never tried there again, these cameras lock you out after a few.
+        self._dvrip_refused: dict[str, str] = {}
 
     async def async_load(self) -> None:
         data = await self._store.async_load()
         if isinstance(data, dict):
             self._logins = data.get("logins", {})
-            self._dvrip_refused = set(data.get("dvrip_refused", []))
+            refused = data.get("dvrip_refused", {})
+            self._dvrip_refused = refused if isinstance(refused, dict) else {}
 
     async def _write(self) -> None:
-        await self._store.async_save({"logins": self._logins, "dvrip_refused": sorted(self._dvrip_refused)})
+        await self._store.async_save({"logins": self._logins, "dvrip_refused": self._dvrip_refused})
+
+    @staticmethod
+    def _hash(login: tuple[str, str]) -> str:
+        import hashlib
+        return hashlib.sha256(f"{login[0]}\0{login[1]}".encode()).hexdigest()
 
     def dvrip_refused(self, mac: str) -> bool:
-        return mac.lower() in self._dvrip_refused
+        """True if DVRIP refused the login saved for *mac* now."""
+        login = self.get(mac)
+        return bool(login) and self._dvrip_refused.get(mac.lower()) == self._hash(login)
 
     async def mark_dvrip_refused(self, mac: str) -> None:
-        self._dvrip_refused.add(mac.lower())
-        await self._write()
+        login = self.get(mac)
+        if login:
+            self._dvrip_refused[mac.lower()] = self._hash(login)
+            await self._write()
 
     def has(self, mac: str) -> bool:
         return mac.lower() in self._logins
@@ -103,10 +113,9 @@ class Logins:
         return (found["username"], found["password"]) if found else None
 
     async def save(self, mac: str, username: str, password: str) -> None:
-        """Keep a login the camera accepted. A different login may get a DVRIP try again."""
+        """Keep a login the camera accepted. DVRIP's refusal sticks to the login
+        it refused: a different one may get one try there."""
         mac = mac.lower()
-        if self.get(mac) != (username, password):
-            self._dvrip_refused.discard(mac)
         self._logins[mac] = {"username": username, "password": password}
         await self._write()
 
@@ -222,7 +231,8 @@ class Mover:
         clients = [c for c in (data.clients if data else []) if str(c.get("mac", "")).lower() != exclude]
         taken = taken_ips(users, clients, exceptions)
         taken |= {r.get("new_ip", "") for m, r in self.moves.items()
-                  if m != exclude and r.get("status") != "put_back" and r.get("new_ip")}
+                  if m != exclude and r.get("new_ip")
+                  and (r.get("status") in ACTIVE + ("done",) or r.get("can_put_back"))}
         return taken
 
     def candidates(self) -> list[dict[str, Any]]:
@@ -338,16 +348,23 @@ class Mover:
             task = self.hass.async_create_task(coro, name)
         self._tasks[mac] = task
 
-    async def start(self, mac: str, username: str | None = None, password: str | None = None) -> dict[str, Any]:
+    async def start(self, mac: str, username: str | None = None, password: str | None = None,
+                    target_ip: str | None = None) -> dict[str, Any]:
         """Approve a move: checks it again, then runs it in the background.
         A login given here is saved once the camera accepts it."""
         async with self._lock:
-            return await self._start(mac.lower(), username, password)
+            return await self._start(mac.lower(), username, password, target_ip)
 
-    async def _start(self, mac: str, username: str | None, password: str | None) -> dict[str, Any]:
+    async def _start(self, mac: str, username: str | None, password: str | None,
+                     target_ip: str | None = None) -> dict[str, Any]:
         plan = await self.plan(mac)
         if not plan.get("ok"):
             return {"ok": False, "error": plan.get("message", ""), "status": "", "old_ip": plan.get("ip", "")}
+        if target_ip and target_ip != plan["target_ip"]:
+            # Another move took that address since the dialog opened.
+            return {"ok": False, "status": "", "old_ip": plan["ip"],
+                    "error": f"{target_ip} has been taken since. It would go to {plan['target_ip']} now: "
+                             "open the move again to approve that."}
         _, d = self._device(mac)
         self.moves[mac] = {
             "mac": mac, "name": plan["name"], "category": d.get("category") or "iot", "status": "moving",
@@ -356,10 +373,10 @@ class Mover:
             "started": _now_iso(), "updated": _now_iso(), "can_put_back": False, "contained_by": "",
             "wired": plan["wired"], "made_rule": "",
         }
-        await self._save()
         # Some cheap cameras have no password: a username alone is a login.
         login = (username, password or "") if username else None
-        self._spawn(mac, self._run_move(mac, login, d))
+        self._spawn(mac, self._run_move(mac, login, d))   # first: a poll never sees it without its task
+        await self._save()
         return {"ok": True, "status": "moving", "old_ip": plan["ip"], "new_ip": plan["target_ip"],
                 "message": f"Moving {plan['name'] or mac} from {plan['ip']} to {plan['target_ip']}. "
                            "This page shows when it's there."}
@@ -406,10 +423,11 @@ class Mover:
                 return
 
             # The reservation first, whatever happens next: a device that
-            # later asks DHCP lands on the right address.
-            await self.api.set_fixed_ip(user["_id"], new)
+            # later asks DHCP lands on the right address. Put back is possible
+            # from just before it changes, in case of a restart in between.
             rec["can_put_back"] = True
             await self._save()
+            await self.api.set_fixed_ip(user["_id"], new)
 
             if static:
                 await self._set_static(mac, rec, d, login, url)
@@ -425,6 +443,10 @@ class Mover:
                 self._update(mac, method="dhcp_renewal", status="waiting", deadline=None,
                              message=f"Reserved {new}. It moves when it next renews its address (within a day) "
                                      "or restarts.")
+        except cn.LoginRefused:
+            self._update(mac, status="failed",
+                         message="The camera refused its login part way through, so the move stopped. Utopia didn't "
+                                 "try again: cameras like this lock you out after a few wrong logins.")
         except Exception as err:  # never leave a move hanging
             _LOGGER.warning("Moving %s failed: %s", mac, err)
             self._update(mac, status="failed", message=f"The move stopped: {err}")
@@ -476,6 +498,11 @@ class Mover:
     async def on_poll(self, data: Any) -> None:
         running = self._running()
         for mac, rec in list(self.moves.items()):
+            if rec.get("status") == "moving" and mac not in running and rec.get("can_put_back"):
+                client = data.client_by_mac(mac)
+                if client and client.get("ip") == rec.get("new_ip"):
+                    self._spawn(mac, self._finish(mac))     # cut short, but it got there
+                    continue
             if rec.get("status") in ("moving", "putting_back") and mac not in running:
                 # Home Assistant restarted or reloaded part way through.
                 what = "the move" if rec["status"] == "moving" else "Put back"
@@ -502,7 +529,7 @@ class Mover:
         from . import camera_net as cn
         rec = self.moves[mac]
         old, new = rec["old_ip"], rec["new_ip"]
-        lan = lan_for(self.coordinator.networks, old, new) or (24, "")
+        lan = lan_for(self.coordinator.networks, old, new)
         try:
             if rec.get("static"):
                 problem = await self._read_back(mac, rec)
@@ -510,9 +537,10 @@ class Mover:
                     self._update(mac, status="failed", message=problem, deadline=None,
                                  unreachable={"mac": mac, "expected_ip": new, "how": (
                                      f"It may have kept a /24 mask. From a computer with a temporary "
-                                     f"{self.local_net.subnet}.250/24 address, open {new} and set its mask to "
-                                     f"{cn.prefix_to_mask(lan[0])} and its gateway to {lan[1] or 'your router'}, "
-                                     "or use Put back from there.")})
+                                     f"{self.local_net.subnet}.250/24 address, open {new} and set its mask "
+                                     + (f"to {cn.prefix_to_mask(lan[0])} and its gateway to {lan[1]}"
+                                        if lan else "and gateway to your LAN's") +
+                                     ", or use Put back from there.")})
                     self._notify(mac, "couldn't be reached on its new address",
                                  f"{rec.get('name') or mac} ({mac}) should be on {new} (was {old}), but Home "
                                  "Assistant can't reach it. Open UniFi Utopia's Local Only page for how to reach it.")
@@ -554,10 +582,11 @@ class Mover:
         from . import camera_net as cn
         login = self.logins.get(mac)
         old, new = rec["old_ip"], rec["new_ip"]
-        prefix, gateway = lan_for(self.coordinator.networks, old, new) or (24, "")
+        lan = lan_for(self.coordinator.networks, old, new)
         url = self._onvif_url(mac, new)
-        if not login or not url:
-            return ""
+        if not login or not url or lan is None:
+            return ""       # nothing to compare against: never "fix" a mask to a guess
+        prefix, gateway = lan
         net = None
         for i in range(READBACK_TRIES):
             try:
@@ -650,8 +679,8 @@ class Mover:
         if rec.get("static") and not login and not self.logins.has(mac):
             return {"ok": False, "error": "Its camera login is needed to change its address back."}
         self._update(mac, status="putting_back", message=f"Putting it back on {rec['old_ip']}.")
-        await self._save()
         self._spawn(mac, self._run_put_back(mac, login))
+        await self._save()
         return {"ok": True, "status": "putting_back", "old_ip": rec["new_ip"], "new_ip": rec["old_ip"],
                 "message": f"Putting {rec.get('name') or mac} back on {rec['old_ip']}."}
 

@@ -975,7 +975,9 @@ async def ws_localnet_status(
         covered = []
         for client in data.clients:
             mac, ip = client.get("mac", "").lower(), client.get("ip", "")
-            rule = blocking_rule(coord.firewall, ip, mac, client.get("network_id", "")) if rr else None
+            # cut_off_by also rules out a device that has a global IPv6 address.
+            rule = blocking_rule(coord.firewall, ip, mac, client.get("network_id", "")) \
+                if rr and coord.cut_off_by(mac, ip) else None
             if rule is not None and rule.id == rr["id"]:
                 e = data.enrich_client(client)
                 covered.append({"mac": mac, "name": e.get("name", ""), "ip": ip,
@@ -1123,6 +1125,7 @@ async def ws_localnet_plan(
         vol.Required("mac"): str,
         vol.Optional("username"): str,
         vol.Optional("password"): str,
+        vol.Optional("target_ip"): str,
     }
 )
 @websocket_api.async_response
@@ -1133,7 +1136,8 @@ async def ws_localnet_move(
     saved in Home Assistant once the camera accepts it."""
     mover = _mover(hass, connection, msg)
     if mover:
-        connection.send_result(msg["id"], await mover.start(msg["mac"], msg.get("username"), msg.get("password")))
+        connection.send_result(msg["id"], await mover.start(msg["mac"], msg.get("username"), msg.get("password"),
+                                                            msg.get("target_ip")))
 
 
 @websocket_api.require_admin

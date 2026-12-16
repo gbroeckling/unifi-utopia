@@ -142,6 +142,7 @@ class Camera:
         self.log = []
         self.reachable = True
         self.logins = 0
+        self.dvrip_broken = False       # answers, but not with a change (not a login refusal)
 
 
 @pytest.fixture
@@ -189,6 +190,8 @@ def cams(monkeypatch):
         cam.logins += 1
         if cam.dvrip_refuses or password != cam.password:
             raise cn.LoginRefused("Ret 203")
+        if cam.dvrip_broken:
+            raise cn.CameraNetError("Ret 101")
         cam.log.append(("dvrip_set", ip, prefix, gateway))
         cam.net = cn.NetSettings(ip=ip, prefix=prefix, gateway=gateway, dns=cam.net.dns, dhcp=False, token="eth0")
         by_ip[ip] = cam
@@ -540,3 +543,68 @@ async def test_finishing_that_fails_doesnt_start_again_every_poll(world, monkeyp
     assert world.mover.moves[PLUG]["status"] == "failed"
     await world.poll()
     assert world.mover.moves[PLUG]["status"] == "failed"
+
+
+# ── the second review ──────────────────────────────────────────────────────────
+
+
+async def test_read_back_never_fixes_a_mask_to_a_guess(world, cams):
+    cams["192.168.1.191"] = Camera("192.168.1.191", prefix=22)
+    cams["192.168.1.191"].dvrip_broken = True                  # so the move goes over ONVIF
+    await world.mover.start(XMEYE_CAM, "admin", "pw")
+    await world.hass.async_block_till_done()
+    assert world.mover.moves[XMEYE_CAM]["method"] == "static_onvif"
+    cams["192.168.1.191"].dvrip_broken = False
+    world.coord.networks = []                                  # e.g. not read after a restart
+    log = list(cams["192.168.1.191"].log)
+    world.appears(XMEYE_CAM, "192.168.2.78")
+    await world.poll()
+    assert cams["192.168.1.191"].log == log                    # nothing written to the camera
+    assert world.mover.moves[XMEYE_CAM]["status"] == "done"
+
+
+async def test_a_poll_while_a_move_is_being_saved_doesnt_call_it_interrupted(world, monkeypatch):
+    real = dm.Mover._save
+    polled = []
+
+    async def save_with_a_poll(self):
+        if not polled:
+            polled.append(1)
+            await self.on_poll(self.coordinator.data)
+        await real(self)
+    monkeypatch.setattr(dm.Mover, "_save", save_with_a_poll)
+    await world.mover.start(PLUG)
+    await world.hass.async_block_till_done()
+    assert polled and world.mover.moves[PLUG]["status"] == "waiting"
+
+
+async def test_the_move_goes_to_the_approved_address_or_not_at_all(world):
+    r = await world.mover.start(PLUG, target_ip="192.168.2.150")
+    assert not r["ok"] and "192.168.2.101" in r["error"] and world.api.calls == []
+    r = await world.mover.start(PLUG, target_ip="192.168.2.101")
+    assert r["ok"]
+
+
+async def test_dvrip_stays_off_for_a_login_it_refused_even_after_typing_it_again(world, cams):
+    await world.logins.save(XMEYE_CAM, "admin", "pw")
+    await world.logins.mark_dvrip_refused(XMEYE_CAM)
+    await world.logins.forget(XMEYE_CAM)
+    await world.logins.save(XMEYE_CAM, "admin", "pw")
+    assert world.logins.dvrip_refused(XMEYE_CAM)
+    await world.logins.save(XMEYE_CAM, "admin", "other")
+    assert not world.logins.dvrip_refused(XMEYE_CAM)
+
+
+async def test_a_move_cut_short_after_it_got_there_is_finished(world):
+    world.mover.moves[PLUG] = {"mac": PLUG, "name": "Tuya plug", "status": "moving", "old_ip": "192.168.3.40",
+                               "new_ip": "192.168.2.101", "can_put_back": True, "category": "iot"}
+    world.appears(PLUG, "192.168.2.101")
+    await world.poll()
+    assert world.mover.moves[PLUG]["status"] == "done" and "192.168.2.101" in world.notes[-1][2]
+
+
+def test_a_failed_move_that_changed_nothing_holds_no_address(world):
+    world.mover.moves["aa:bb:cc:00:00:09"] = {"status": "failed", "new_ip": "192.168.2.101", "can_put_back": False}
+    world.mover.moves["aa:bb:cc:00:00:08"] = {"status": "failed", "new_ip": "192.168.2.102", "can_put_back": True}
+    taken = world.mover._taken()
+    assert "192.168.2.101" not in taken and "192.168.2.102" in taken
