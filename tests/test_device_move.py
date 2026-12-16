@@ -72,7 +72,7 @@ class Coordinator:
         self.store = Store()
         self.updates = 0
 
-    def cut_off_by(self, mac, ip, network_id=""):
+    def cut_off_by(self, mac, ip, network_id=None, ipv6=None):
         r = blocking_rule(self.firewall, ip, mac)
         return r.name if r else ""
 
@@ -608,3 +608,18 @@ def test_a_failed_move_that_changed_nothing_holds_no_address(world):
     world.mover.moves["aa:bb:cc:00:00:08"] = {"status": "failed", "new_ip": "192.168.2.102", "can_put_back": True}
     taken = world.mover._taken()
     assert "192.168.2.101" not in taken and "192.168.2.102" in taken
+
+
+async def test_a_login_refused_part_way_through_is_forgotten(world, cams, monkeypatch):
+    # A user-level ONVIF account: it may read the settings, not change them.
+    cams["192.168.1.54"] = Camera("192.168.1.54")
+
+    class RefusesTheChange(cn.OnvifNet):
+        async def set_network(self, *a, **kw):
+            raise cn.LoginRefused("NotAuthorized")
+    monkeypatch.setattr(cn, "OnvifNet", RefusesTheChange)
+    await world.mover.start(AXIS, "admin", "pw")
+    await world.hass.async_block_till_done()
+    rec = world.mover.moves[AXIS]
+    assert rec["status"] == "failed" and not world.logins.has(AXIS)
+    assert world.mover.public_moves()[AXIS]["needs_login"] is True

@@ -653,6 +653,8 @@ class UniFiUtopiaCoordinator(DataUpdateCoordinator[UniFiUtopiaData]):
             try:
                 groups = await self.api.get_firewall_groups()
             except UniFiApiError:
+                if any(r.get("src_firewallgroup_ids") or r.get("dst_firewallgroup_ids") for r in raw):
+                    raise         # those rules can't be read without them: keep the last good copy
                 groups = []
             rules = parse_firewall_rules(raw, groups)
             zone = []

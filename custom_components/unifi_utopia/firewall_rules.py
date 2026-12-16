@@ -289,7 +289,7 @@ def rule_for_range(rules: list[Rule], cidr: str) -> dict[str, Any] | None:
     lo, hi = int(local.network_address), int(local.broadcast_address)
     for r in range_rules(rules):
         rule = r["_rule"]
-        if (rule.any_source and rule.zone_networks is None) or any(local.subnet_of(n) for n in rule.nets) \
+        if (rule.any_source and rule.source == "firewall_rule") or any(local.subnet_of(n) for n in rule.nets) \
                 or any(a <= lo and hi <= b for a, b in rule.ranges):
             return r
     return None

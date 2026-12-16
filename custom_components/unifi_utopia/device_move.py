@@ -444,6 +444,7 @@ class Mover:
                              message=f"Reserved {new}. It moves when it next renews its address (within a day) "
                                      "or restarts.")
         except cn.LoginRefused:
+            await self.logins.forget(mac)      # Put back asks for it again rather than retrying it
             self._update(mac, status="failed",
                          message="The camera refused its login part way through, so the move stopped. Utopia didn't "
                                  "try again: cameras like this lock you out after a few wrong logins.")
@@ -501,7 +502,7 @@ class Mover:
             if rec.get("status") == "moving" and mac not in running and rec.get("can_put_back"):
                 client = data.client_by_mac(mac)
                 if client and client.get("ip") == rec.get("new_ip"):
-                    self._spawn(mac, self._finish(mac))     # cut short, but it got there
+                    self._spawn(mac, self._finish(mac, client))     # cut short, but it got there
                     continue
             if rec.get("status") in ("moving", "putting_back") and mac not in running:
                 # Home Assistant restarted or reloaded part way through.
@@ -516,14 +517,14 @@ class Mover:
                 continue
             client = data.client_by_mac(mac)
             if client and client.get("ip") == rec.get("new_ip"):
-                self._spawn(mac, self._finish(mac))
+                self._spawn(mac, self._finish(mac, client))
             elif rec.get("deadline") and time.time() > rec["deadline"]:
                 self._spawn(mac, self._overdue(mac))
 
     def _running(self) -> set[str]:
         return {m for m, t in self._tasks.items() if not t.done()}
 
-    async def _finish(self, mac: str) -> None:
+    async def _finish(self, mac: str, client: dict[str, Any] | None = None) -> None:
         """It's on its new address: check a static camera kept the LAN's
         mask, make sure it's cut off, and say so with the old and new IP."""
         from . import camera_net as cn
@@ -545,7 +546,9 @@ class Mover:
                                  f"{rec.get('name') or mac} ({mac}) should be on {new} (was {old}), but Home "
                                  "Assistant can't reach it. Open UniFi Utopia's Local Only page for how to reach it.")
                     return
-            by = self.coordinator.cut_off_by(mac, new)
+            # This poll's record of it: the coordinator's data may not be there yet.
+            by = self.coordinator.cut_off_by(mac, new, (client or {}).get("network_id", ""),
+                                             (client or {}).get("ipv6_addresses") or [])
             if not by:
                 result = await self.local_net.block_device_internet(self.api, mac)
                 if result.get("ok") and not result.get("existing"):
