@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.4.4 — 2026-12-16
+
+UniFi Utopia understands a local-only range rule, and moves problem devices into the range once you approve.
+
+- **It reads your controller's firewall.** A rule that drops a whole range from the internet (for example `192.168.2.0/24` under Internet Out) is recognised, with the accept rules above it that make exceptions (a NAS, say). The first matching rule wins, as on the controller. Zone-based firewall policies to the External zone are read too.
+- Devices that rule cuts off count as contained, so the phone-home monitor watches them and shows "contained" or "NOT contained" like a device Utopia put on local-only itself. Before, a camera already in the range showed as not contained.
+- The Local Only page shows the rule: its name, the range, the exceptions and the devices it cuts off. Per-device "UB:" rules stay as the fallback when there's no range rule.
+- No range rule yet? The Local Only page offers to create one, with an accept above it for each exception you tick (a NAS in the range is suggested). Rules Utopia creates use rule number 20000 or higher.
+- **Problem devices:** cameras and cloud-tied devices that can reach the internet, firmware with known exploited flaws or years old, devices that try to reach a cloud or probe for a way out, and devices with a reservation in the range that they never moved to. Each one has its reasons and the address it would get.
+- **Approve move** puts a device in the range. On DHCP: it reserves the address, then reconnects the device (Wi-Fi) or restarts it (cameras, with their login). With its own static IP: it changes the address on the camera itself, keeps it static with your network's real mask and gateway, and reserves it too. XMEye cameras are changed over their own protocol (port 34567) first, because their ONVIF can keep a /24 mask and cut the camera off from the rest of the network. If the camera refuses the login, Utopia stops: these cameras lock you out after a few wrong logins.
+- The camera login is asked once per camera and kept in Home Assistant's storage for later moves and Put back. It's never shown again or written to the log.
+- A device already in the range is never moved. A device with a reservation in the range moves to that address.
+- After a move, Utopia checks the controller sees the device on its new address and that it's cut off (the range rule, or a traffic rule of its own when no range rule covers it). The old and new IP are on the page, in a notification and in a new `unifi_utopia_device_moved` event. Blue Iris and other recorders aren't changed: update them to the new IP.
+- If a moved camera can't be reached on its new address, the page says so, with its MAC, the address it should be on and how to reach it.
+- **Put back** restores the old address (on the camera, or its old reservation) and removes a traffic rule the move made. Rules you made are never touched.
+- New addresses skip every reservation on the controller, every address a device is on and the range rule's exceptions. Before, Utopia only counted its own assignments, so it could hand out an address another device had (the IoT range overlaps common WLED reservations).
+- Utopia's own local-only assignments follow the controller: when a reservation was changed there, Utopia takes it and the Local Only page lists the change.
+- The "camera on main network" flag and advice go by whether the camera can reach the internet and its address, not by the network's name. On the one flat network the guide recommends, every camera had the flag, even ones in the range.
+- Blocks logged by the range rule count as containment working, not as threats.
+- The Network Access page counts devices the range rule cuts off as local-only, and no longer lists cameras in the range as exposed.
+- Home Assistant 2026.10 and later: the access point devices and the Wi-Fi coverage survey use its new device registry calls. The old ones are deprecated there and stop working in 2027.10.
+
 ## 0.4.3 — 2026-11-25
 
 Fixes for 0.4.2.

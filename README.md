@@ -79,7 +79,14 @@ Devices scoring above the threshold are flagged for your attention.
 Identifies 50+ camera manufacturers including Hikvision, Dahua, XMEye/Xiongmai, Reolink, EZVIZ, Imou, Amcrest, Foscam, Annke, Lorex, Swann, Axis, Vivotek, Uniview, and many others. Also detects camera chip vendors (HiSilicon, Ingenic) that appear in generic/white-label cameras.
 
 ### Local-Only Network Management
-Assign devices to your local-only subnet (192.168.2.x) directly from the panel. Devices on this range work locally (RTSP streaming, ONVIF, NVR recording) but cannot reach the internet. IP addresses are automatically grouped by device category:
+Devices on your local-only subnet (192.168.2.x) work locally (RTSP streaming, ONVIF, NVR recording) but can't reach the internet.
+
+- **Range rule.** UniFi Utopia reads your controller's firewall. A rule that drops the whole range from the internet (Internet Out, for example `192.168.2.0/24`) is shown on the Local Only page with its exceptions (accept rules above it, such as a NAS) and the devices it cuts off, and those devices count as contained. With no range rule, the page offers to create one; per-device traffic rules are the fallback.
+- **Problem devices.** Cameras and cloud-tied devices that can reach the internet, risky firmware, phone-home traffic and devices that never moved to their reservation in the range are listed with their reasons.
+- **Approve move.** In Action Mode, a device moves into the range only when you approve it. A DHCP device gets a reservation and is reconnected or restarted. A camera with its own static IP is changed on the camera (ONVIF, or XMEye's own protocol on port 34567) with your network's real mask and gateway, and stays static. The camera login is asked once and kept in Home Assistant's storage. A device already in the range is never moved.
+- **Old and new IP.** Each move shows both on the page and in a notification, and fires `unifi_utopia_device_moved`. Recorders such as Blue Iris aren't changed: update them yourself. **Put back** restores the old address.
+
+New addresses skip every reservation on the controller and every address in use. They're grouped by device category:
 
 | Range | Category | Range | Category |
 |-------|----------|-------|----------|
@@ -172,7 +179,7 @@ When you first open the panel, it is in read-only mode. You can:
 ### Action Mode
 Toggle **Action Mode** at the top of the panel to enable changes:
 - Categorize devices manually
-- Assign devices to the local-only subnet (192.168.2.x)
+- Move devices into the local-only subnet (192.168.2.x), and put them back
 - Block or quarantine devices
 - Create per-port firewall rules
 - Trust or ignore devices
@@ -245,6 +252,10 @@ Two options (Settings → Devices & services → UniFi Utopia → Configure) dec
 - **When any other new device shows up**: `notify` (default) sends one notification listing them, `off` does nothing.
 
 Devices already on the network when you install or update don't count as new. Every new device also fires `unifi_utopia_new_device` (`mac`, `ip`, `name`, `vendor`, `category`, `is_camera`).
+
+### Device moved event
+
+When an approved move is done, UniFi Utopia fires `unifi_utopia_device_moved` with `mac`, `name`, `old_ip` and `new_ip`, so an automation can tell you, or your recorder, the new address.
 
 ### Containment failed event
 
