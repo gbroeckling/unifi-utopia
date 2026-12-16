@@ -154,8 +154,8 @@ def find_candidates(devices: list[dict[str, Any]], in_range: Any,
                 reasons.append(("high", "Camera that can reach the internet"))
             ha = d.get("home_automation") or {}
             if ha.get("tier") == "cloud_local":
-                reasons.append(("medium", f"{ha.get('brand') or 'It'} talks to its cloud. It can run locally: "
-                                          "switch Home Assistant to that first, or it stops working"))
+                reasons.append(("low", f"{ha.get('brand') or 'It'} talks to its cloud. It can run locally: "
+                                       "switch Home Assistant to that first, or it stops working"))
         vulns = d.get("vulns") or {}
         exploited = [f["cve"] for f in vulns.get("findings") or [] if f.get("status") in ("affected", "likely")]
         if exploited:
@@ -169,10 +169,12 @@ def find_candidates(devices: list[dict[str, Any]], in_range: Any,
             reasons.append(("medium", "Tries many ports on one server, looking for a way out"))
         if ph.get("dns_bypass"):
             reasons.append(("low", "Uses its own DNS server"))
+        if not reasons:
+            # A suspicion score alone isn't a reason to move anything: phones and
+            # laptops with private MAC addresses score high.
+            continue
         if d.get("threat_level") == "high" and (d.get("is_camera") or cat in ("iot", "unknown")):
             reasons.append(("medium", f"High suspicion score ({d.get('suspicion_score', 0)})"))
-        if not reasons:
-            continue
         priority = min((p for p, _ in reasons), key=lambda p: PRIORITY_ORDER[p])
         out.append({
             "mac": mac, "name": d.get("name") or d.get("hostname") or "", "ip": ip,

@@ -266,7 +266,7 @@ def test_candidates(world):
     assert found[WIFI_CAM]["target_ip"] == "192.168.2.87"         # the address it was meant to have
     assert found[XMEYE_CAM]["target_ip"] == "192.168.2.78"
     assert found[AXIS]["priority"] == "high" and found[AXIS]["target_ip"] == "192.168.2.30"
-    assert found[PLUG]["priority"] == "medium" and found[PLUG]["target_ip"] == "192.168.2.101"
+    assert found[PLUG]["priority"] == "low" and found[PLUG]["target_ip"] == "192.168.2.101"
     assert "Tuya" in found[PLUG]["reasons"][0]
 
 
@@ -623,3 +623,14 @@ async def test_a_login_refused_part_way_through_is_forgotten(world, cams, monkey
     rec = world.mover.moves[AXIS]
     assert rec["status"] == "failed" and not world.logins.has(AXIS)
     assert world.mover.public_moves()[AXIS]["needs_login"] is True
+
+
+def test_a_suspicion_score_alone_makes_no_candidate():
+    # A Mac and an Apple Watch: private MAC addresses, score 6.
+    devs = [{"mac": "a", "ip": "192.168.3.44", "category": "unknown", "containment": None, "threat_level": "high",
+             "suspicion_score": 6},
+            {"mac": "b", "ip": "192.168.3.50", "category": "unknown", "containment": None, "threat_level": "high",
+             "suspicion_score": 6, "is_camera": True}]
+    found = dm.find_candidates(devs, lambda ip: ip.startswith("192.168.2."))
+    assert [c["mac"] for c in found] == ["b"]
+    assert found[0]["reasons"] == ["Camera that can reach the internet", "High suspicion score (6)"]
