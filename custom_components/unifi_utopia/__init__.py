@@ -154,7 +154,10 @@ async def _do_setup(hass: HomeAssistant, entry: ConfigEntry) -> None:
     }
 
     from .access_points import drop_old_connections
-    drop_old_connections(hass, entry)
+    try:
+        drop_old_connections(hass, entry)
+    except Exception:  # tidying up after 0.4.2; never worth failing setup over
+        _LOGGER.warning("Could not tidy up access point devices", exc_info=True)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     # Wi-Fi coverage survey (wifi_survey.py): reads UniFi and PadSpan HA, writes neither;

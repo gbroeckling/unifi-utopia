@@ -43,6 +43,12 @@ ONVIF_PROBES_PER_PASS = 3
 ONVIF_HINT_PORTS = frozenset({80, 2020, 8000, 8080, 8899})
 
 
+def _global_v6(addr: str) -> bool:
+    """A global IPv6 address (not link-local fe80::/10 or unique-local fc00::/7)."""
+    a = str(addr or "").lower()
+    return ":" in a and not a.startswith(("fe8", "fe9", "fea", "feb", "fc", "fd"))
+
+
 class UniFiUtopiaData:
     """Snapshot returned by the coordinator after each poll."""
 
@@ -621,9 +627,12 @@ class UniFiUtopiaCoordinator(DataUpdateCoordinator[UniFiUtopiaData]):
         """Lower-case names of controller rules that keep devices local-only."""
         return local_only_names(self.firewall, self.local_cidr)
 
-    def cut_off_by(self, mac: str, ip: str, network_id: str = "") -> str:
+    def cut_off_by(self, mac: str, ip: str, network_id: str = "", ipv6: list[str] | None = None) -> str:
         """Name of the controller firewall rule that cuts this device off the
-        internet ("" if none does)."""
+        internet ("" if none does). A device with a global IPv6 address isn't
+        cut off by a rule for its IPv4 address."""
+        if any(_global_v6(a) for a in ipv6 or []):
+            return ""
         rule = blocking_rule(self.firewall, ip, mac, network_id)
         return (rule.name or "a firewall rule") if rule else ""
 
@@ -664,7 +673,11 @@ class UniFiUtopiaCoordinator(DataUpdateCoordinator[UniFiUtopiaData]):
             _LOGGER.debug("Could not read reservations and networks", exc_info=True)
             return
         if self.local_net is not None and self.users:
-            changes = await self.local_net.sync_with_controller(self.users, clients, now_iso)
+            try:
+                changes = await self.local_net.sync_with_controller(self.users, clients, now_iso)
+            except Exception:  # never fail the poll over it
+                _LOGGER.debug("Could not bring local-only assignments in line", exc_info=True)
+                changes = []
             for c in changes:
                 _LOGGER.info("Local-only assignment for %s follows the controller: %s, not %s",
                              c["mac"], c["controller_ip"], c["utopia_ip"])
@@ -698,7 +711,7 @@ class UniFiUtopiaCoordinator(DataUpdateCoordinator[UniFiUtopiaData]):
         by_rule = {}
         for c in clients:
             mac = c.get("mac", "").lower()
-            name = self.cut_off_by(mac, c.get("ip", ""), c.get("network_id", "")) if mac else ""
+            name = self.cut_off_by(mac, c.get("ip", ""), c.get("network_id", ""), c.get("ipv6_addresses")) if mac else ""
             if name:
                 by_rule[mac] = name
         return out | set(by_rule), by_rule

@@ -40,22 +40,23 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def lan_for(networks: list[dict[str, Any]], ip: str) -> tuple[int, str]:
+def lan_for(networks: list[dict[str, Any]], ip: str, also: str = "") -> tuple[int, str] | None:
     """(prefix length, gateway) of the controller network *ip* is on, e.g.
-    (22, "192.168.1.1") for "192.168.1.1/22". Falls back to (24, "")."""
+    (22, "192.168.1.1") for "192.168.1.1/22". With *also*, that address has to
+    be on the same network. None when no known network holds them: then
+    Utopia doesn't know the mask and gateway to give a camera."""
     try:
-        addr = ipaddress.IPv4Address(ip)
+        addrs = [ipaddress.IPv4Address(a) for a in (ip, also) if a]
     except ValueError:
-        return 24, ""
+        return None
     for n in networks or []:
-        subnet = n.get("ip_subnet") or ""
         try:
-            iface = ipaddress.IPv4Interface(subnet)
+            iface = ipaddress.IPv4Interface(n.get("ip_subnet") or "")
         except ValueError:
             continue
-        if addr in iface.network:
+        if addrs and all(a in iface.network for a in addrs):
             return iface.network.prefixlen, str(iface.ip)
-    return 24, ""
+    return None
 
 
 def is_xmeye(device: dict[str, Any]) -> bool:
@@ -74,11 +75,25 @@ class Logins:
         from homeassistant.helpers.storage import Store
         self._store = Store(hass, 1, LOGIN_STORE_KEY)
         self._logins: dict[str, dict[str, str]] = {}
+        # Cameras whose DVRIP (port 34567) refused the saved login: never tried
+        # again with it, they lock you out after a few.
+        self._dvrip_refused: set[str] = set()
 
     async def async_load(self) -> None:
         data = await self._store.async_load()
         if isinstance(data, dict):
             self._logins = data.get("logins", {})
+            self._dvrip_refused = set(data.get("dvrip_refused", []))
+
+    async def _write(self) -> None:
+        await self._store.async_save({"logins": self._logins, "dvrip_refused": sorted(self._dvrip_refused)})
+
+    def dvrip_refused(self, mac: str) -> bool:
+        return mac.lower() in self._dvrip_refused
+
+    async def mark_dvrip_refused(self, mac: str) -> None:
+        self._dvrip_refused.add(mac.lower())
+        await self._write()
 
     def has(self, mac: str) -> bool:
         return mac.lower() in self._logins
@@ -88,12 +103,16 @@ class Logins:
         return (found["username"], found["password"]) if found else None
 
     async def save(self, mac: str, username: str, password: str) -> None:
-        self._logins[mac.lower()] = {"username": username, "password": password}
-        await self._store.async_save({"logins": self._logins})
+        """Keep a login the camera accepted. A different login may get a DVRIP try again."""
+        mac = mac.lower()
+        if self.get(mac) != (username, password):
+            self._dvrip_refused.discard(mac)
+        self._logins[mac] = {"username": username, "password": password}
+        await self._write()
 
     async def forget(self, mac: str) -> None:
         if self._logins.pop(mac.lower(), None) is not None:
-            await self._store.async_save({"logins": self._logins})
+            await self._write()
 
 
 def find_candidates(devices: list[dict[str, Any]], in_range: Any,
@@ -171,6 +190,7 @@ class Mover:
         self.scanner = scanner
         self._session = session
         self._tasks: dict[str, asyncio.Task] = {}
+        self._lock = asyncio.Lock()      # one approval at a time, so two never pick the same address
 
     # ── what the panel reads ─────────────────────────────────────────
 
@@ -179,20 +199,31 @@ class Mover:
         return self.local_net.moves
 
     def public_moves(self) -> dict[str, dict[str, Any]]:
-        """Moves without what Put back keeps for itself."""
-        return {m: {k: v for k, v in rec.items() if k not in ("before", "made_rule", "deadline", "channel",
-                                                             "user_id", "escalated")}
+        """Moves without what Put back keeps for itself, and whether Put back
+        needs the camera's login (a static camera whose login isn't saved)."""
+        return {m: {**{k: v for k, v in rec.items() if k not in ("before", "made_rule", "deadline", "channel",
+                                                                  "user_id", "escalated")},
+                    "needs_login": bool(rec.get("static") and not self.logins.has(m))}
                 for m, rec in self.moves.items()}
 
     def _reservations(self) -> dict[str, str]:
         return {str(u.get("mac", "")).lower(): u.get("fixed_ip", "")
                 for u in self.coordinator.users if u.get("use_fixedip") and u.get("fixed_ip")}
 
-    def _taken(self) -> set[str]:
+    def _taken(self, exclude: str = "") -> set[str]:
+        """Addresses nobody may be moved to: what the controller has handed
+        out (local_network.taken_ips), plus where every move that isn't put
+        back is going, since the controller's reservations are read only every
+        few minutes. *exclude*: leave this device's own addresses out."""
         from .local_network import taken_ips
         data = self.coordinator.data
         exceptions = (self.coordinator.range_rule or {}).get("exceptions", [])
-        return taken_ips(self.coordinator.users, data.clients if data else [], exceptions)
+        users = [u for u in self.coordinator.users if str(u.get("mac", "")).lower() != exclude]
+        clients = [c for c in (data.clients if data else []) if str(c.get("mac", "")).lower() != exclude]
+        taken = taken_ips(users, clients, exceptions)
+        taken |= {r.get("new_ip", "") for m, r in self.moves.items()
+                  if m != exclude and r.get("status") != "put_back" and r.get("new_ip")}
+        return taken
 
     def candidates(self) -> list[dict[str, Any]]:
         data = self.coordinator.data
@@ -202,10 +233,12 @@ class Mover:
         taken = self._taken()
         out = []
         for c in found:
-            if self.moves.get(c["mac"], {}).get("status") in ACTIVE + ("done",):
-                continue
-            target = c.pop("reserved") if self.local_net.in_range(c.get("reserved", "")) else None
-            c.pop("reserved", None)
+            rec = self.moves.get(c["mac"], {})
+            if rec.get("status") in ACTIVE + ("done",) or rec.get("can_put_back"):
+                continue        # on the Moves card instead
+            reserved = c.pop("reserved", "")
+            # Its own reservation in the range, if nobody else has that address.
+            target = reserved if self.local_net.in_range(reserved) and reserved not in self._taken(c["mac"]) else None
             target = target or self.local_net.next_available_ip(c["category"], taken)
             if target:
                 taken.add(target)     # each card shows its own address
@@ -233,8 +266,8 @@ class Mover:
 
     def _target(self, mac: str, category: str) -> str | None:
         reserved = self._reservations().get(mac, "")
-        if self.local_net.in_range(reserved):
-            return reserved          # it was meant to go there: keep that address
+        if self.local_net.in_range(reserved) and reserved not in self._taken(mac):
+            return reserved          # it was meant to go there, and nobody else has it: keep that address
         return self.local_net.next_available_ip(category, self._taken())
 
     async def plan(self, mac: str) -> dict[str, Any]:
@@ -251,8 +284,12 @@ class Mover:
             return {**base, "ok": False, "refuse": "already_local",
                     "message": f"It's already on {ip}, in {self.local_net.subnet}.x. Utopia never moves a device "
                                "that's already there."}
-        if self.moves.get(mac, {}).get("status") in ACTIVE:
+        rec = self.moves.get(mac, {})
+        if rec.get("status") in ACTIVE:
             return {**base, "ok": False, "refuse": "moving", "message": "A move for it is still under way."}
+        if rec.get("can_put_back"):
+            return {**base, "ok": False, "refuse": "moving",
+                    "message": "An earlier move of it isn't finished. Put it back first, then move it again."}
         target = self._target(mac, d.get("category") or "iot")
         if not target:
             return {**base, "ok": False, "refuse": "no_free_ip",
@@ -304,7 +341,10 @@ class Mover:
     async def start(self, mac: str, username: str | None = None, password: str | None = None) -> dict[str, Any]:
         """Approve a move: checks it again, then runs it in the background.
         A login given here is saved once the camera accepts it."""
-        mac = mac.lower()
+        async with self._lock:
+            return await self._start(mac.lower(), username, password)
+
+    async def _start(self, mac: str, username: str | None, password: str | None) -> dict[str, Any]:
         plan = await self.plan(mac)
         if not plan.get("ok"):
             return {"ok": False, "error": plan.get("message", ""), "status": "", "old_ip": plan.get("ip", "")}
@@ -359,6 +399,11 @@ class Mover:
                                             "dns": list(net.dns), "dhcp": net.dhcp}
             static = None if net is None or net.dhcp is None else not net.dhcp
             rec["static"] = static
+            if static and lan_for(self.coordinator.networks, old, new) is None:
+                self._update(mac, status="failed",
+                             message=f"It has its own static IP, but Utopia can't tell your network's mask and "
+                                     f"gateway for {old} and {new} from the controller, so nothing was changed.")
+                return
 
             # The reservation first, whatever happens next: a device that
             # later asks DHCP lands on the right address.
@@ -395,15 +440,16 @@ class Mover:
         a /24 and leave the camera cut off from the rest of the LAN."""
         from . import camera_net as cn
         old, new = rec["old_ip"], rec["new_ip"]
-        prefix, gateway = lan_for(self.coordinator.networks, old)
-        gateway = gateway or (rec["before"]["net"] or {}).get("gateway", "")
+        prefix, gateway = lan_for(self.coordinator.networks, old, new)
         channel = ""
-        if is_xmeye(d) and self._dvrip_open(mac):
+        if is_xmeye(d) and self._dvrip_open(mac) and not self.logins.dvrip_refused(mac):
             try:
                 await cn.dvrip_set_network(old, *login, ip=new, prefix=prefix, gateway=gateway)
                 channel = "dvrip"
             except cn.LoginRefused:
-                _LOGGER.debug("DVRIP login refused by %s, using ONVIF", mac)   # newer firmware; ONVIF took it
+                # Newer firmware; ONVIF took the login. Never try DVRIP with it again.
+                _LOGGER.debug("DVRIP login refused by %s, using ONVIF", mac)
+                await self.logins.mark_dvrip_refused(mac)
             except cn.CameraNetError as err:
                 _LOGGER.debug("DVRIP change failed on %s: %s", mac, err)
         unconfirmed = ""
@@ -428,8 +474,18 @@ class Mover:
     # ── each poll: finish, or say what's holding it up ───────────────
 
     async def on_poll(self, data: Any) -> None:
+        running = self._running()
         for mac, rec in list(self.moves.items()):
-            if rec.get("status") not in ("moving", "waiting") or mac in self._running():
+            if rec.get("status") in ("moving", "putting_back") and mac not in running:
+                # Home Assistant restarted or reloaded part way through.
+                what = "the move" if rec["status"] == "moving" else "Put back"
+                self._update(mac, status="failed", deadline=None,
+                             message=f"Home Assistant restarted during {what}, so it may be part done. "
+                                     + ("Use Put back to undo what was changed." if rec.get("can_put_back")
+                                        else "Nothing had been changed yet."))
+                await self._save()
+                continue
+            if rec.get("status") not in ("moving", "waiting") or mac in running:
                 continue
             client = data.client_by_mac(mac)
             if client and client.get("ip") == rec.get("new_ip"):
@@ -446,6 +502,7 @@ class Mover:
         from . import camera_net as cn
         rec = self.moves[mac]
         old, new = rec["old_ip"], rec["new_ip"]
+        lan = lan_for(self.coordinator.networks, old, new) or (24, "")
         try:
             if rec.get("static"):
                 problem = await self._read_back(mac, rec)
@@ -454,8 +511,7 @@ class Mover:
                                  unreachable={"mac": mac, "expected_ip": new, "how": (
                                      f"It may have kept a /24 mask. From a computer with a temporary "
                                      f"{self.local_net.subnet}.250/24 address, open {new} and set its mask to "
-                                     f"{cn.prefix_to_mask(lan_for(self.coordinator.networks, old)[0])} and its "
-                                     f"gateway to {lan_for(self.coordinator.networks, old)[1] or 'your router'}, "
+                                     f"{cn.prefix_to_mask(lan[0])} and its gateway to {lan[1] or 'your router'}, "
                                      "or use Put back from there.")})
                     self._notify(mac, "couldn't be reached on its new address",
                                  f"{rec.get('name') or mac} ({mac}) should be on {new} (was {old}), but Home "
@@ -484,6 +540,10 @@ class Mover:
             self._notify(mac, f"moved to {new}",
                          f"{rec.get('name') or mac} ({mac}) moved from {old} to {new}. Update Blue Iris or any "
                          "recorder that uses its address.")
+        except Exception as err:  # never left "waiting", to be started again on every poll
+            _LOGGER.warning("Finishing the move of %s failed: %s", mac, err)
+            self._update(mac, status="failed", deadline=None,
+                         message=f"It's on {new}, but finishing the move stopped: {err}")
         finally:
             await self._save()
             self.coordinator.async_update_listeners()
@@ -494,7 +554,7 @@ class Mover:
         from . import camera_net as cn
         login = self.logins.get(mac)
         old, new = rec["old_ip"], rec["new_ip"]
-        prefix, gateway = lan_for(self.coordinator.networks, old)
+        prefix, gateway = lan_for(self.coordinator.networks, old, new) or (24, "")
         url = self._onvif_url(mac, new)
         if not login or not url:
             return ""
@@ -503,6 +563,10 @@ class Mover:
             try:
                 net = await cn.OnvifNet(await self._session_get(), url, *login).get_network()
                 break
+            except cn.LoginRefused:
+                await self.logins.forget(mac)
+                return (f"It's on {new}, but it refused its saved login there (forgotten now), so Utopia couldn't "
+                        "check its mask.")
             except cn.CameraNetError:
                 if i < READBACK_TRIES - 1:
                     await asyncio.sleep(10)
@@ -511,10 +575,12 @@ class Mover:
                     "a /24 mask.")
         if net.prefix == prefix:
             return ""
-        if rec.get("channel") != "dvrip" and self._dvrip_open(mac):
+        if rec.get("channel") != "dvrip" and self._dvrip_open(mac) and not self.logins.dvrip_refused(mac):
             try:
                 await cn.dvrip_set_network(new, *login, ip=new, prefix=prefix, gateway=gateway)
                 return ""
+            except cn.LoginRefused:
+                await self.logins.mark_dvrip_refused(mac)
             except cn.CameraNetError as err:
                 _LOGGER.debug("DVRIP mask fix failed on %s: %s", mac, err)
         return f"It's on {new} but with a /{net.prefix} mask, not /{prefix}, so it may not reach the rest of your LAN."
@@ -531,6 +597,11 @@ class Mover:
                 rec["escalated"] = True
                 _, d = self._device(mac)
                 net = await cn.OnvifNet(await self._session_get(), url, *login).get_network()
+                if net.dhcp is False and lan_for(self.coordinator.networks, old, new) is None:
+                    self._update(mac, status="waiting", deadline=None,
+                                 message=f"It's still on {old}: it has its own static IP, and Utopia can't tell your "
+                                         "network's mask and gateway from the controller to change it.")
+                    return
                 if net.dhcp is False:
                     rec["static"] = True
                     rec.setdefault("before", {})["net"] = {"ip": net.ip, "prefix": net.prefix,
@@ -575,15 +646,16 @@ class Mover:
             return {"ok": False, "error": "There's no move of this device to put back."}
         if mac in self._running():
             return {"ok": False, "error": "A move for it is still under way."}
-        if username:
-            await self.logins.save(mac, username, password or "")
+        login = (username, password or "") if username else None
+        if rec.get("static") and not login and not self.logins.has(mac):
+            return {"ok": False, "error": "Its camera login is needed to change its address back."}
         self._update(mac, status="putting_back", message=f"Putting it back on {rec['old_ip']}.")
         await self._save()
-        self._spawn(mac, self._run_put_back(mac))
+        self._spawn(mac, self._run_put_back(mac, login))
         return {"ok": True, "status": "putting_back", "old_ip": rec["new_ip"], "new_ip": rec["old_ip"],
                 "message": f"Putting {rec.get('name') or mac} back on {rec['old_ip']}."}
 
-    async def _run_put_back(self, mac: str) -> None:
+    async def _run_put_back(self, mac: str, given: tuple[str, str] | None = None) -> None:
         from . import camera_net as cn
         rec = self.moves[mac]
         before = rec.get("before") or {}
@@ -591,10 +663,11 @@ class Mover:
         client, _ = self._device(mac)
         here = (client or {}).get("ip") or new
         notes = []
+        login = given or self.logins.get(mac)
         try:
             net = before.get("net")
             if rec.get("static") and net:
-                login, url = self.logins.get(mac), self._onvif_url(mac, here)
+                url = self._onvif_url(mac, here)
                 if not login or not url:
                     raise cn.CameraNetError("its camera login is needed to change it back")
                 if rec.get("channel") == "dvrip":
@@ -603,6 +676,8 @@ class Mover:
                     onvif = cn.OnvifNet(await self._session_get(), url, *login)
                     if await onvif.set_network(net["ip"], net["prefix"], net["gateway"], net.get("dns") or []):
                         await onvif.reboot()
+                if given:
+                    await self.logins.save(mac, *given)
             user_id = rec.get("user_id", "")
             if user_id:
                 if before.get("use_fixedip") and before.get("fixed_ip"):
@@ -612,7 +687,7 @@ class Mover:
             if rec.get("made_rule"):
                 await self.local_net.unblock_device_internet(self.api, mac)
             if not rec.get("static"):
-                login, url = self.logins.get(mac), self._onvif_url(mac, here)
+                url = self._onvif_url(mac, here)
                 if not rec.get("wired"):
                     await self.api.reconnect_client(mac)
                 elif login and url:
@@ -628,6 +703,13 @@ class Mover:
             self._notify(mac, f"put back on {old}",
                          f"{rec.get('name') or mac} ({mac}) is going back from {new} to {old}. Update Blue Iris or "
                          "any recorder that uses its address.")
+        except cn.LoginRefused:
+            if not given:
+                await self.logins.forget(mac)
+            self._update(mac, status="failed",
+                         message=f"The camera refused the login, so it's still on {here}. Utopia stopped there: "
+                                 "cameras like this lock you out after a few wrong logins. Put back again with its "
+                                 "login.")
         except Exception as err:
             _LOGGER.warning("Putting %s back failed: %s", mac, err)
             self._update(mac, status="failed", message=f"Put back stopped: {err}. It may still be on {here}.")

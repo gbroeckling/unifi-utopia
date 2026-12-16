@@ -131,7 +131,7 @@ class UniFiUtopiaPanel extends HTMLElement {
     this._updateMain();
   }
 
-  async _removeLocal(mac) { if (!this._actionMode) { alert("Enable Action Mode first."); return; } const r = await this._ws("unifi_utopia/localnet_remove", { mac }); if (r) setTimeout(() => this._fetchAll(), 800); }
+  async _removeLocal(mac) { if (!this._actionMode) { alert("Enable Action Mode first."); return; } const r = await this._ws("unifi_utopia/localnet_remove", { mac }); if (r && !r.ok) alert(_plain(`Error: ${r.error || "unknown"}`)); if (r) setTimeout(() => this._fetchAll(), 800); }
   async _ensureRule() { if (!this._actionMode) { alert("Enable Action Mode first."); return; } const r = await this._ws("unifi_utopia/localnet_ensure_rule"); if (r) alert(r.ok ? `Firewall rule ${r.status}: ${r.rule_id||"done"}` : `Error: ${r.error}`); setTimeout(() => this._fetchAll(), 800); }
 
   // ── Local-only moves ──────────────────────────────────────────────
@@ -206,10 +206,36 @@ class UniFiUtopiaPanel extends HTMLElement {
   async _putBack(mac) {
     if (!this._actionMode) { alert("Enable Action Mode first."); return; }
     const mv = ((this._localnet || {}).moves || {})[_esc(mac)] || {};
-    if (!confirm(_plain(`Put back ${mv.name || mac}?\n\nThis restores ${mv.old_ip || "its old IP"} and removes any per-device rule Utopia made for this move.`))) return;
-    const r = await this._ws("unifi_utopia/localnet_put_back", { mac });
-    alert(this._lnResult(r));
-    this._lnAfterChange();
+    const what = `This restores ${mv.old_ip || "its old IP"} and removes any per-device rule Utopia made for this move.`;
+    if (!mv.needs_login) {
+      if (!confirm(_plain(`Put back ${mv.name || mac}?\n\n${what}`))) return;
+      const r = await this._ws("unifi_utopia/localnet_put_back", { mac });
+      alert(this._lnResult(r));
+      this._lnAfterChange();
+      return;
+    }
+    // A static camera whose login isn't saved: ask for it, the same way as for a move.
+    const m = this._openModal(`<h2>Put back ${mv.name || _esc(mac)}</h2>
+      <p>${what}</p>
+      <div class="id-title">Camera login</div>
+      <input type="text" class="id-name" id="lnUser" placeholder="Username" autocomplete="off" />
+      <input type="password" class="id-name" id="lnPass" placeholder="Password" autocomplete="off" />
+      <p style="margin-top:0">Needed to change its address back on the camera. Saved in Home Assistant once the camera accepts it.</p>
+      <div class="modal-err" id="lnErr"></div>
+      <div class="modal-actions"><button class="btn" data-mclose="1">Cancel</button><button class="btn btn-local" id="lnPb">Put back</button></div>`);
+    const go = m.querySelector("#lnPb"), cancel = m.querySelector("[data-mclose]"), err = m.querySelector("#lnErr");
+    m.querySelector("#lnUser").focus();
+    go.addEventListener("click", async () => {
+      const u = m.querySelector("#lnUser"), pw = m.querySelector("#lnPass");
+      if (!u.value.trim()) { err.textContent = "Enter the camera's username."; u.focus(); return; }
+      const args = { mac, username: u.value.trim(), password: pw.value };
+      go.disabled = cancel.disabled = true; go.textContent = "Putting back…"; m.dataset.busy = "1";
+      const r = await this._ws("unifi_utopia/localnet_put_back", args);
+      delete args.password;
+      this._closeModal();
+      alert(this._lnResult(r));
+      this._lnAfterChange();
+    });
   }
 
   async _createRangeRule(mc) {
@@ -438,7 +464,7 @@ class UniFiUtopiaPanel extends HTMLElement {
     const cov = mc.querySelector("#lnCovered");
     if (cov) cov.addEventListener("toggle", () => { this._lnCoveredOpen = cov.open; });
     mc.querySelectorAll("[data-localremove]").forEach(btn => {
-      btn.addEventListener("click", () => { if(confirm(`Remove local-only assignment for ${btn.dataset.mac}?`)) this._removeLocal(btn.dataset.mac); });
+      btn.addEventListener("click", () => { if(confirm(_plain(`Forget Utopia's local-only record for ${btn.dataset.mac}?\n\nIts reservation and rules on the controller stay as they are. To undo a move, use Put back.`))) this._removeLocal(btn.dataset.mac); });
     });
     mc.querySelectorAll("[data-ensureFw]").forEach(btn => {
       btn.addEventListener("click", () => this._ensureRule());

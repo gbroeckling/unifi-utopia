@@ -100,7 +100,9 @@ def test_a_wider_rule_covers_the_local_range():
     assert rule_for_range(rules, "192.168.8.0/24") is None
 
 
-ZONES = [{"_id": "z-int", "zone_key": "internal"}, {"_id": "z-ext", "zone_key": "external"}]
+ZONES = [{"_id": "z-int", "zone_key": "internal", "network_ids": ["lan"]},
+         {"_id": "z-iot", "zone_key": "internal", "network_ids": ["iot"]},
+         {"_id": "z-ext", "zone_key": "external"}]
 
 
 def policy(index, action, ips=None, **kw):
@@ -121,9 +123,10 @@ def test_zone_based_policies():
         policy(30000, "ALLOW", predefined=True),
     ], ZONES)
     assert [r.index for r in rules] == [10000, 10001]
-    assert blocking_rule(rules, "192.168.2.80").index == 10001
-    assert blocking_rule(rules, "192.168.2.245") is None
-    assert blocking_rule(rules, "192.168.9.5") is None              # not towards the internet
+    assert blocking_rule(rules, "192.168.2.80", network_id="lan").index == 10001
+    assert blocking_rule(rules, "192.168.2.245", network_id="lan") is None
+    assert blocking_rule(rules, "192.168.9.5", network_id="lan") is None   # not towards the internet
+    assert blocking_rule(rules, "192.168.2.80") is None                    # which zone it's in is unknown
     r = rule_for_range(rules, "192.168.2.0/24")
     assert r["source"] == "firewall_policy" and r["exceptions"][0]["address"] == "192.168.2.245"
     assert parse_firewall_policies([policy(1, "BLOCK", ["192.168.2.0/24"])], []) == []   # legacy controller
@@ -137,7 +140,36 @@ def test_zone_policy_limited_to_some_traffic_isnt_a_cut_off():
                                                           "ips": ["192.168.4.0/24"], "match_opposite_ips": True}),
     ], ZONES)
     for ip in ("192.168.2.5", "192.168.3.5", "192.168.4.5", "192.168.6.5"):
-        assert blocking_rule(rules, ip) is None
+        assert blocking_rule(rules, ip, network_id="lan") is None
+
+
+def test_zone_policy_only_covers_its_own_source_zone_and_ipv4():
+    rules = parse_firewall_policies([
+        policy(10000, "BLOCK", source={"zone_id": "z-iot", "matching_target": "ANY"}),
+        policy(10001, "BLOCK", ["192.168.5.0/24"], ip_version="IPV6"),
+    ], ZONES)
+    assert blocking_rule(rules, "192.168.1.5", network_id="lan") is None     # a block from the IoT zone
+    assert blocking_rule(rules, "192.168.7.5", network_id="iot").index == 10000
+    assert blocking_rule(rules, "192.168.5.5", network_id="lan") is None     # IPv6 only
+
+
+def test_source_groups_we_cant_read_never_stand_for_everyone():
+    groups = [{"_id": "ports", "group_type": "port-group", "group_members": ["443"]},
+              {"_id": "v6", "group_type": "ipv6-address-group", "group_members": ["fd00::/64"]},
+              {"_id": "addr", "group_type": "address-group", "group_members": ["192.168.2.0/24"]}]
+    for gids in (["missing"], ["v6"], ["addr", "ports"]):
+        rules = parse_firewall_rules([legacy(20000, "drop", src_firewallgroup_ids=gids)], groups)
+        assert blocking_rule(rules, "192.168.2.80") is None, gids
+        assert blocking_rule(rules, "192.168.1.80") is None, gids
+    # Groups not read at all (the call failed): same.
+    assert blocking_rule(parse_firewall_rules([legacy(20000, "drop", src_firewallgroup_ids=["addr"])]),
+                         "192.168.2.80") is None
+
+
+def test_a_drop_for_part_of_the_range_isnt_the_range_rule():
+    rules = parse_firewall_rules([legacy(20000, "drop", "192.168.2.128/25")])
+    assert rule_for_range(rules, "192.168.2.0/24") is None
+    assert blocking_rule(rules, "192.168.2.200") is not None                 # those devices are still cut off
 
 
 def test_new_rules_use_free_indexes_from_20000_with_exceptions_above_the_drop():

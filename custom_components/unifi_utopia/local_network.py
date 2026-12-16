@@ -31,10 +31,31 @@ def taken_ips(users: list[dict[str, Any]] | None, clients: list[dict[str, Any]] 
     controller, every address a live client is on, and each single address a
     range rule makes an exception for (a NAS that needs the internet)."""
     out = {u.get("fixed_ip", "") for u in users or [] if u.get("use_fixedip") and u.get("fixed_ip")}
+    # The address each known device last had: an offline device with its own
+    # static IP comes back on it.
+    out |= {u.get("last_ip", "") for u in users or [] if u.get("last_ip")}
     out |= {c.get("ip", "") for c in clients or [] if c.get("ip")}
     for e in exceptions or []:
-        out |= {a.strip() for a in str(e.get("address", "")).split(",") if "/" not in a and "-" not in a}
+        for a in str(e.get("address", "")).split(","):
+            out |= _addresses(a.strip())
     return {ip for ip in out if ip}
+
+
+def _addresses(value: str, limit: int = 1024) -> set[str]:
+    """'192.168.2.5', '192.168.2.240/29' or '192.168.2.10-192.168.2.20' as a
+    set of addresses (nothing for anything bigger than *limit*)."""
+    import ipaddress
+    try:
+        if "-" in value:
+            a, _, b = value.partition("-")
+            lo, hi = int(ipaddress.IPv4Address(a.strip())), int(ipaddress.IPv4Address(b.strip()))
+            return {str(ipaddress.IPv4Address(n)) for n in range(lo, hi + 1)} if 0 <= hi - lo < limit else set()
+        net = ipaddress.IPv4Network(value, strict=False)
+    except ValueError:
+        return set()
+    if net.num_addresses == 1:
+        return {str(net.network_address)}
+    return {str(h) for h in net.hosts()} if net.num_addresses <= limit else set()
 
 
 STORAGE_KEY = "unifi_utopia_localnet"
@@ -352,22 +373,16 @@ class LocalNetworkManager:
                 "block_error": block_result.get("error", "")}
 
     async def remove_assignment(self, api: Any, mac: str) -> dict[str, Any]:
-        """Remove a local-only IP assignment and clear the reservation."""
+        """Forget Utopia's local-only record of a device. Its reservation and
+        rules on the controller stay as they are (since 0.4.4: clearing them
+        could drop a device out of the range at its next renewal, or take away
+        a rule Utopia didn't make). A device Utopia moved goes back with Put
+        back instead."""
         mac = mac.lower()
-        info = self._assignments.get(mac)
-        if not info:
+        if not self._assignments.get(mac):
             return {"ok": False, "error": "Not assigned"}
-
-        user_id = info.get("user_id", "")
-        if user_id:
-            try:
-                await api.clear_fixed_ip(user_id)
-            except Exception as err:
-                _LOGGER.warning("Could not clear reservation for %s: %s", mac, err)
-
-        # Remove internet block.
-        await self.unblock_device_internet(api, mac)
-
+        if (self._moves.get(mac) or {}).get("can_put_back"):
+            return {"ok": False, "error": "Utopia moved this device: use Put back on the Local Only page."}
         self._assignments.pop(mac, None)
         await self.async_save()
         return {"ok": True, "mac": mac}

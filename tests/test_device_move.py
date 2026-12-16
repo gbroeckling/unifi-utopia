@@ -406,3 +406,137 @@ async def test_put_back_restores_a_reservation_it_had(world):
     await world.mover.put_back(WIFI_CAM)
     await world.hass.async_block_till_done()
     assert ("reserve", "u-wifi", "192.168.2.87") == world.api.calls[-2]    # what it had before the move
+
+
+# ── what the review of 0.4.4 found ────────────────────────────────────────────
+
+
+async def test_two_moves_close_together_never_get_the_same_address(world):
+    # The controller's reservations are read every few minutes; the first move's isn't there yet.
+    world.devices.append(device(client("aa:bb:cc:00:00:02", "192.168.3.41", wired=False), name="Plug 2",
+                                category="iot", is_camera=False,
+                                home_automation={"tier": "cloud_local", "brand": "Tuya"}))
+    world.clients.append(next(c for c in [client("aa:bb:cc:00:00:02", "192.168.3.41", wired=False)]))
+    world.users.append({"_id": "u-plug2", "mac": "aa:bb:cc:00:00:02", "use_fixedip": False})
+    world.coord.data = Data(world.clients, world.devices)
+    a = await world.mover.start(PLUG)
+    b = await world.mover.start("aa:bb:cc:00:00:02")
+    assert a["new_ip"] == "192.168.2.101" and b["new_ip"] == "192.168.2.102"
+
+
+async def test_a_static_camera_isnt_changed_when_the_network_is_unknown(world, cams):
+    cams["192.168.1.54"] = Camera("192.168.1.54")
+    world.coord.networks = []                                 # couldn't be read
+    await world.mover.start(AXIS, "admin", "pw")
+    await world.hass.async_block_till_done()
+    rec = world.mover.moves[AXIS]
+    assert rec["status"] == "failed" and "mask" in rec["message"]
+    assert world.api.calls == [] and not any(isinstance(e, tuple) for e in cams["192.168.1.54"].log)
+
+
+async def test_its_reservation_in_the_range_isnt_used_when_another_device_is_on_it(world):
+    world.clients.append(client("aa:00:00:00:00:87", "192.168.2.87"))
+    world.devices.append(device(world.clients[-1], name="someone else", containment="quiet"))
+    world.coord.data = Data(world.clients, world.devices)
+    plan = await world.mover.plan(WIFI_CAM)
+    assert plan["target_ip"] != "192.168.2.87"
+
+
+async def test_a_failed_move_must_be_put_back_before_moving_again(world):
+    async def broken(mac):
+        raise RuntimeError("controller said no")
+    world.api.reconnect_client = broken
+    await world.mover.start(PLUG)
+    await world.hass.async_block_till_done()
+    assert world.mover.moves[PLUG]["status"] == "failed" and world.mover.moves[PLUG]["can_put_back"]
+    assert PLUG not in {c["mac"] for c in world.mover.candidates()}
+    plan = await world.mover.plan(PLUG)
+    assert not plan["ok"] and "Put it back first" in plan["message"]
+
+
+async def test_a_move_cut_short_by_a_restart_doesnt_stay_moving(world):
+    world.mover.moves[PLUG] = {"mac": PLUG, "status": "moving", "old_ip": "192.168.3.40", "new_ip": "192.168.2.101",
+                               "can_put_back": True}
+    await world.poll()
+    rec = world.mover.moves[PLUG]
+    assert rec["status"] == "failed" and "restarted" in rec["message"] and "Put back" in rec["message"]
+
+
+async def test_read_back_stops_at_the_first_refused_login(world, cams):
+    cams["192.168.1.54"] = Camera("192.168.1.54")
+    await world.mover.start(AXIS, "admin", "pw")
+    await world.hass.async_block_till_done()
+    cams["192.168.1.54"].password = "changed"
+    before = cams["192.168.1.54"].logins
+    world.appears(AXIS, "192.168.2.30")
+    await world.poll()
+    assert cams["192.168.1.54"].logins == before + 1 and not world.logins.has(AXIS)
+    assert "refused" in world.mover.moves[AXIS]["message"]
+
+
+async def test_dvrip_that_refused_once_is_never_tried_again_with_that_login(world, cams):
+    cams["192.168.1.191"] = Camera("192.168.1.191", dvrip_refuses=True, onvif_keeps_24=True)
+    await world.mover.start(XMEYE_CAM, "admin", "pw")
+    await world.hass.async_block_till_done()
+    assert world.logins.dvrip_refused(XMEYE_CAM)
+    logins = cams["192.168.1.191"].logins                       # ONVIF read, one DVRIP try, ONVIF set
+    world.appears(XMEYE_CAM, "192.168.2.78")
+    await world.poll()
+    # The read-back finds /24 but doesn't try DVRIP again to fix it.
+    assert cams["192.168.1.191"].logins == logins + 1
+    assert world.mover.moves[XMEYE_CAM]["status"] == "failed" and "/24" in world.mover.moves[XMEYE_CAM]["message"]
+
+
+async def test_put_back_saves_a_login_only_once_the_camera_takes_it(world, cams):
+    cams["192.168.1.54"] = Camera("192.168.1.54")
+    await world.mover.start(AXIS, "admin", "pw")
+    await world.hass.async_block_till_done()
+    world.appears(AXIS, "192.168.2.30")
+    await world.poll()
+    await world.logins.forget(AXIS)
+    assert world.mover.public_moves()[AXIS]["needs_login"] is True
+    r = await world.mover.put_back(AXIS)
+    assert not r["ok"] and "login" in r["error"]
+    await world.mover.put_back(AXIS, "admin", "wrong")
+    await world.hass.async_block_till_done()
+    assert world.mover.moves[AXIS]["status"] == "failed" and not world.logins.has(AXIS)
+    await world.mover.put_back(AXIS, "admin", "pw")
+    await world.hass.async_block_till_done()
+    assert world.mover.moves[AXIS]["status"] == "put_back" and world.logins.get(AXIS) == ("admin", "pw")
+
+
+async def test_a_refused_saved_login_on_put_back_is_forgotten(world, cams):
+    cams["192.168.1.54"] = Camera("192.168.1.54")
+    await world.mover.start(AXIS, "admin", "pw")
+    await world.hass.async_block_till_done()
+    world.appears(AXIS, "192.168.2.30")
+    await world.poll()
+    cams["192.168.1.54"].password = "changed"
+    await world.mover.put_back(AXIS)
+    await world.hass.async_block_till_done()
+    assert world.mover.moves[AXIS]["status"] == "failed" and not world.logins.has(AXIS)
+
+
+async def test_remove_only_forgets_utopias_record(world):
+    world.local._assignments = {"aa:00:00:00:00:80": {"ip": "192.168.2.80"}}
+    r = await world.local.remove_assignment(world.api, "aa:00:00:00:00:80")
+    assert r["ok"] and world.api.calls == [] and world.local.assignments == {}
+    await world.mover.start(PLUG)
+    await world.hass.async_block_till_done()
+    world.appears(PLUG, "192.168.2.101")
+    await world.poll()
+    r = await world.local.remove_assignment(world.api, PLUG)
+    assert not r["ok"] and "Put back" in r["error"]
+
+
+async def test_finishing_that_fails_doesnt_start_again_every_poll(world, monkeypatch):
+    async def boom(*a, **kw):
+        raise RuntimeError("storage full")
+    monkeypatch.setattr(world.coord.store, "record_ip_change", boom)
+    await world.mover.start(PLUG)
+    await world.hass.async_block_till_done()
+    world.appears(PLUG, "192.168.2.101")
+    await world.poll()
+    assert world.mover.moves[PLUG]["status"] == "failed"
+    await world.poll()
+    assert world.mover.moves[PLUG]["status"] == "failed"

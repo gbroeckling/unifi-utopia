@@ -42,8 +42,15 @@ class Rule:
     network_ids: set[str] = field(default_factory=set)
     whole: bool = True          # all internet traffic, not just some ports/protocols/destinations
     new_connections: bool = True  # matches new connections (not only established/related)
+    zone_networks: set[str] | None = None  # zone-based: only clients on these networks
 
     def matches(self, ip: str, mac: str = "", network_id: str = "") -> bool:
+        if self.zone_networks is not None:
+            if network_id:
+                if network_id not in self.zone_networks:
+                    return False
+            elif self.action != "accept":
+                return False     # can't tell which zone it's in: a block doesn't count, an accept might
         if self.any_source:
             return True
         if mac and mac.lower() in self.macs:
@@ -123,8 +130,8 @@ def _add_address(rule: Rule, value: str) -> bool:
 
 def parse_firewall_rules(rules: list[dict[str, Any]], groups: list[dict[str, Any]] | None = None) -> list[Rule]:
     """Enabled WAN_OUT rules, in the order the controller runs them."""
-    members = {g.get("_id"): g.get("group_members") or [] for g in groups or []
-               if g.get("group_type") in ("address-group", None)}
+    kinds = {g.get("_id"): g.get("group_type") for g in groups or []}
+    members = {g.get("_id"): g.get("group_members") or [] for g in groups or []}
     out = []
     for r in rules or []:
         if not r.get("enabled", True) or r.get("ruleset") != "WAN_OUT":
@@ -139,9 +146,15 @@ def parse_firewall_rules(rules: list[dict[str, Any]], groups: list[dict[str, Any
         rule = Rule(id=str(r.get("_id", "")), name=str(r.get("name", "")), index=index,
                     action=action, source="firewall_rule")
         readable = _add_address(rule, r.get("src_address", ""))
+        limited = False
         for gid in r.get("src_firewallgroup_ids") or []:
-            for m in members.get(gid, []):
-                readable = _add_address(rule, m) and readable
+            if kinds.get(gid) == "address-group":
+                for m in members.get(gid, []):
+                    readable = _add_address(rule, m) and readable
+            elif kinds.get(gid) == "port-group":
+                limited = True       # source ports: only some of its traffic
+            else:
+                readable = False     # IPv6 group, or groups we couldn't read
         if r.get("src_mac_address"):
             rule.macs.add(str(r["src_mac_address"]).lower())
         if r.get("src_networkconf_id"):
@@ -156,7 +169,7 @@ def parse_firewall_rules(rules: list[dict[str, Any]], groups: list[dict[str, Any
         elif not (rule.nets or rule.ranges or rule.macs or rule.network_ids):
             rule.any_source = True
         port = r.get("dst_port") or ""
-        rule.whole = rule.whole and (
+        rule.whole = rule.whole and not limited and (
             (r.get("protocol") or "all") == "all" and not r.get("protocol_match_excepted")
             and not r.get("dst_address") and not r.get("dst_firewallgroup_ids")
             and not r.get("dst_networkconf_id") and not port and not r.get("ipsec")
@@ -177,9 +190,12 @@ def parse_firewall_policies(policies: list[dict[str, Any]], zones: list[dict[str
     external = {z.get("_id") for z in zones or [] if z.get("zone_key") == "external"}
     if not external:
         return []
+    zone_nets = {z.get("_id"): {str(n) for n in z.get("network_ids") or []} for z in zones or []}
     out = []
     for p in policies or []:
         if not p.get("enabled", True) or p.get("predefined"):
+            continue
+        if str(p.get("ip_version", "BOTH")).upper() == "IPV6":
             continue
         dst = p.get("destination") or {}
         if dst.get("zone_id") not in external:
@@ -190,7 +206,7 @@ def parse_firewall_policies(policies: list[dict[str, Any]], zones: list[dict[str
             continue
         src = p.get("source") or {}
         rule = Rule(id=str(p.get("_id", "")), name=str(p.get("name", "")), index=int(p.get("index") or 0),
-                    action=action, source="firewall_policy")
+                    action=action, source="firewall_policy", zone_networks=zone_nets.get(src.get("zone_id")))
         target = str(src.get("matching_target", "ANY")).upper()
         readable = not src.get("match_opposite_ips") and not src.get("match_opposite_networks")
         if target == "ANY":
@@ -259,15 +275,17 @@ def range_rules(rules: list[Rule]) -> list[dict[str, Any]]:
 
 
 def rule_for_range(rules: list[Rule], cidr: str) -> dict[str, Any] | None:
-    """The range rule that covers *cidr* (the local-only subnet), if any.
-    It doesn't have to be exact: a drop for 192.168.2.0/23 covers .2.x too."""
+    """The range rule that covers all of *cidr* (the local-only subnet), if
+    any. It doesn't have to be exact: a drop for 192.168.2.0/23 covers .2.x
+    too, but one for 192.168.2.128/25 doesn't."""
     try:
         local = ipaddress.IPv4Network(cidr, strict=False)
     except ValueError:
         return None
-    probe = Rule(id="", name="", index=0, action="drop", source="", nets=[local])
+    lo, hi = int(local.network_address), int(local.broadcast_address)
     for r in range_rules(rules):
-        if probe.overlaps(r["_rule"]):
+        rule = r["_rule"]
+        if any(local.subnet_of(n) for n in rule.nets) or any(a <= lo and hi <= b for a, b in rule.ranges):
             return r
     return None
 

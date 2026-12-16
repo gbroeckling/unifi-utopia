@@ -27,10 +27,14 @@ def manager(hass) -> LocalNetworkManager:
 
 
 def test_taken_counts_reservations_live_clients_and_exceptions():
-    taken = taken_ips(USERS, CLIENTS, EXCEPTIONS + [{"address": "192.168.2.0/24"}])
+    taken = taken_ips(USERS, CLIENTS, EXCEPTIONS + [{"address": "192.168.2.240/29"},
+                                                    {"address": "192.168.2.20-192.168.2.22"}])
     assert {"192.168.2.110", "192.168.2.111", "192.168.2.80", "192.168.2.30", "192.168.2.245"} <= taken
+    assert {"192.168.2.241", "192.168.2.246", "192.168.2.20", "192.168.2.22"} <= taken
     assert "192.168.2.101" not in taken          # use_fixedip off: not a reservation
-    assert "192.168.2.0/24" not in taken
+    assert "192.168.2.240/29" not in taken
+    # An offline device comes back on the address it last had.
+    assert "192.168.2.66" in taken_ips([{"mac": "x", "use_fixedip": False, "last_ip": "192.168.2.66"}], [])
 
 
 def test_next_free_address_skips_what_the_controller_has_handed_out(hass):
