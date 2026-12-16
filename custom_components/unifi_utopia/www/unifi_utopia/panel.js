@@ -25,6 +25,12 @@ function _sanitize(v) {
   }
   return v;
 }
+// alert()/confirm() show plain text, so undo _sanitize there (' not &#39;).
+// Never put the result into innerHTML.
+const _UNESC = Object.fromEntries(Object.entries(_ESC).map(([k, v]) => [v, k]));
+const _plain = (s) => String(s).replace(/&(amp|lt|gt|quot|#39|#96);/g, (e) => _UNESC[e]);
+// Move states that are still running; the Local Only view polls while any exist.
+const LN_ACTIVE = ["moving", "waiting", "putting_back"];
 
 class UniFiUtopiaPanel extends HTMLElement {
   constructor() {
@@ -51,6 +57,11 @@ class UniFiUtopiaPanel extends HTMLElement {
     this._reportPreview = null;
     this._lastView = null;
     this._initialized = false;
+    this._modal = null;           // open dialog element (lives in the shadow root, outside #mc)
+    this._lnPollTimer = null;     // fast localnet_status poll while moves run
+    this._lnPollUntil = 0;        // keep polling a little after starting a move
+    this._lnCoveredOpen = false;
+    this._lnExcOff = new Set();   // suggested range-rule exceptions the user unticked
   }
 
   set hass(h) {
@@ -59,7 +70,7 @@ class UniFiUtopiaPanel extends HTMLElement {
   }
   setConfig(c) {}
   connectedCallback() { if (this._hass && !this._initialized) { this._initialized = true; this._render(); this._fetchAll(); this._startPolling(); } }
-  disconnectedCallback() { this._stopPolling(); }
+  disconnectedCallback() { this._stopPolling(); this._stopMovePoll(); this._closeModal(); }
 
   // ── Data ──────────────────────────────────────────────────────────
   async _ws(type, extra = {}) { if (!this._hass) return null; try { return _sanitize(await this._hass.callWS({ type, ...extra })); } catch (e) { console.warn("[UB]", type, e); return null; } }
@@ -85,7 +96,8 @@ class UniFiUtopiaPanel extends HTMLElement {
     if (sr && sr.results) this._scanCache = { ...sr.results, ...this._scanCache };
     if (rp) this._report = rp;
     if (lr) this._learned = lr;
-    this._render();
+    // A full render would pull focus out of an open dialog's inputs.
+    if (this._modal) this._updateMain(); else this._render();
   }
 
   _startPolling() { this._stopPolling(); this._pollTimer = setInterval(() => this._fetchAll(), 30000); }
@@ -119,9 +131,127 @@ class UniFiUtopiaPanel extends HTMLElement {
     this._updateMain();
   }
 
-  async _assignLocal(mac, category, name) { if (!this._actionMode) { alert("Enable Action Mode first."); return; } const r = await this._ws("unifi_utopia/localnet_assign", { mac, category, name: name||undefined }); if (r) { alert(r.ok ? `Assigned ${r.ip} to ${mac}` : `Error: ${r.error}`); setTimeout(() => this._fetchAll(), 800); } }
   async _removeLocal(mac) { if (!this._actionMode) { alert("Enable Action Mode first."); return; } const r = await this._ws("unifi_utopia/localnet_remove", { mac }); if (r) setTimeout(() => this._fetchAll(), 800); }
   async _ensureRule() { if (!this._actionMode) { alert("Enable Action Mode first."); return; } const r = await this._ws("unifi_utopia/localnet_ensure_rule"); if (r) alert(r.ok ? `Firewall rule ${r.status}: ${r.rule_id||"done"}` : `Error: ${r.error}`); setTimeout(() => this._fetchAll(), 800); }
+
+  // ── Local-only moves ──────────────────────────────────────────────
+  // Every "move to local only" button opens this one dialog. A login typed
+  // here goes only into the WS call; the inputs are blanked and the dialog
+  // removed before the result is shown.
+  _openModal(html) {
+    if (!this._modal) {
+      const m = document.createElement("div");
+      m.className = "modal-back";
+      m.addEventListener("keydown", e => { if (e.key === "Escape" && !m.dataset.busy) this._closeModal(); });
+      this._modal = m;
+      this.shadowRoot.appendChild(m);
+    }
+    this._modal.innerHTML = `<div class="modal" role="dialog" aria-modal="true">${html}</div>`;
+    this._modal.querySelectorAll("[data-mclose]").forEach(b => b.addEventListener("click", () => this._closeModal()));
+    return this._modal;
+  }
+  _closeModal() {
+    const m = this._modal;
+    if (!m) return;
+    this._modal = null;
+    m.querySelectorAll("input").forEach(i => { i.value = ""; });
+    m.remove();
+  }
+  _lnResult(r) {
+    if (!r) return "The request failed. Check the Home Assistant log.";
+    return _plain(r.ok ? (r.message || `${r.old_ip || "?"} → ${r.new_ip || "?"}`) : `Error: ${r.error || r.message || "unknown"}`);
+  }
+  _lnAfterChange() { this._lnPollUntil = Date.now() + 15000; setTimeout(() => this._fetchAll(), 1000); }
+
+  async _approveMove(mac) {
+    if (!this._actionMode) { alert("Enable Action Mode first."); return; }
+    if (!mac) return;
+    const close = '<div class="modal-actions"><button class="btn" data-mclose="1">Close</button></div>';
+    this._openModal(`<h2>Move to local only</h2><div class="scan-loading">Checking ${_esc(mac)}…</div>${close}`);
+    const p = await this._ws("unifi_utopia/localnet_plan", { mac });
+    if (!this._modal) return;
+    if (!p) { this._openModal(`<h2>Move to local only</h2><p>Couldn't plan this move. Check the Home Assistant log.</p>${close}`); return; }
+    const title = `<h2>Move ${p.name || _esc(mac)} to local only</h2>`;
+    if (p.refuse || p.ok === false) { this._openModal(`${title}<p>${p.message || p.error || "This device can't be moved."}</p>${close}`); return; }
+    const steps = p.steps || [];
+    const m = this._openModal(`${title}
+      <div class="mono" style="font-size:13px;margin-bottom:8px">${p.ip || "?"} → ${p.target_ip || "?"}</div>
+      ${steps.length ? `<div class="id-title">What happens</div><ol>${steps.map(s => `<li>${s}</li>`).join("")}</ol>` : ""}
+      ${p.needs_login && !p.has_login ? `<div class="id-title" style="margin-top:10px">Camera login</div>
+        <input type="text" class="id-name" id="lnUser" placeholder="Username" autocomplete="off" />
+        <input type="password" class="id-name" id="lnPass" placeholder="Password" autocomplete="off" />
+        <p style="margin-top:0">Saved in Home Assistant for this camera's later moves and Put back.</p>` : ""}
+      ${p.has_login ? "<p>Using the saved camera login.</p>" : ""}
+      <p>Blue Iris and other recorders aren't changed. You'll see the old and new IP here and in a notification.</p>
+      <div class="modal-err" id="lnErr"></div>
+      <div class="modal-actions"><button class="btn" data-mclose="1">Cancel</button><button class="btn btn-local" id="lnMove">Move</button></div>`);
+    const mv = m.querySelector("#lnMove"), cancel = m.querySelector("[data-mclose]"), err = m.querySelector("#lnErr");
+    (m.querySelector("#lnUser") || mv).focus();
+    mv.addEventListener("click", async () => {
+      const u = m.querySelector("#lnUser"), pw = m.querySelector("#lnPass");
+      const args = { mac };
+      if (u) {
+        if (!u.value.trim()) { err.textContent = "Enter the camera's username."; u.focus(); return; }
+        args.username = u.value.trim(); args.password = pw ? pw.value : "";
+      }
+      mv.disabled = cancel.disabled = true; mv.textContent = "Moving…"; m.dataset.busy = "1";
+      const r = await this._ws("unifi_utopia/localnet_move", args);
+      delete args.password;
+      this._closeModal();
+      alert(this._lnResult(r));
+      this._lnAfterChange();
+    });
+  }
+
+  async _putBack(mac) {
+    if (!this._actionMode) { alert("Enable Action Mode first."); return; }
+    const mv = ((this._localnet || {}).moves || {})[_esc(mac)] || {};
+    if (!confirm(_plain(`Put back ${mv.name || mac}?\n\nThis restores ${mv.old_ip || "its old IP"} and removes any per-device rule Utopia made for this move.`))) return;
+    const r = await this._ws("unifi_utopia/localnet_put_back", { mac });
+    alert(this._lnResult(r));
+    this._lnAfterChange();
+  }
+
+  async _createRangeRule(mc) {
+    if (!this._actionMode) { alert("Enable Action Mode first."); return; }
+    const cr = (this._localnet || {}).create_rule || {};
+    const ips = [...mc.querySelectorAll("[data-lnexc]")].filter(cb => cb.checked).map(cb => cb.dataset.lnexc);
+    const keep = (cr.suggested_exceptions || []).filter(s => ips.includes(_plain(s.ip)));
+    const msg = `Create a controller rule that drops all of ${cr.cidr} from the internet?\n\n`
+      + "Every device in that range loses internet access right away, including ones Utopia didn't assign.\n\n"
+      + (keep.length ? `These stay online (an accept rule above the drop rule):\n${keep.map(s => `  ${s.name || ""} ${s.ip}`).join("\n")}` : "No exceptions: nothing in that range stays online.");
+    if (!confirm(_plain(msg))) return;
+    const r = await this._ws("unifi_utopia/localnet_create_range_rule", { exceptions: ips });
+    if (!r) alert("The request failed. Check the Home Assistant log.");
+    else if (r.ok) { this._lnExcOff.clear(); alert(_plain(`Created: ${(r.rules || []).map(x => `${x.name} (rule ${x.rule_index})`).join(", ") || "done"}`)); }
+    else alert(_plain(`Error: ${r.error || "unknown"}`));
+    setTimeout(() => this._fetchAll(), 800);
+  }
+
+  _lnActive() { return Date.now() < this._lnPollUntil || Object.values((this._localnet || {}).moves || {}).some(m => LN_ACTIVE.includes(m.status)); }
+  // Called after every main render: poll every 5 s while a move runs and the
+  // Local Only view is showing, stop otherwise.
+  _lnSchedule() {
+    if (this._view === "localnet" && this._lnActive()) { if (!this._lnPollTimer) this._lnPollTimer = setTimeout(() => this._lnPoll(), 5000); }
+    else this._stopMovePoll();
+  }
+  _stopMovePoll() { if (this._lnPollTimer) { clearTimeout(this._lnPollTimer); this._lnPollTimer = null; } }
+  async _lnPoll() {
+    this._lnPollTimer = null;
+    if (this._view !== "localnet") return;
+    const ln = await this._ws("unifi_utopia/localnet_status");
+    if (ln) this._localnet = ln;
+    if (this._view !== "localnet") return;
+    // Don't wipe a field the user is typing in (Check IP); the next round renders.
+    const ae = this.shadowRoot.activeElement;
+    if (ae && ae.tagName === "INPUT" && !(this._modal && this._modal.contains(ae))) this._lnSchedule();
+    else this._updateMain();
+  }
+  _lnTime(v) {
+    if (v == null || v === "") return 0;
+    const ms = typeof v === "number" ? (v < 1e12 ? v * 1000 : v) : Date.parse(v);
+    return isNaN(ms) ? 0 : ms;
+  }
 
   // ── Render ────────────────────────────────────────────────────────
   _render() {
@@ -169,6 +299,7 @@ class UniFiUtopiaPanel extends HTMLElement {
         </nav>
         <main class="content" id="mc"></main>
       </div>`;
+    if (this._modal) this.shadowRoot.appendChild(this._modal);
 
     // Nav click handlers
     this.shadowRoot.querySelectorAll(".nav-item").forEach(el => {
@@ -223,6 +354,7 @@ class UniFiUtopiaPanel extends HTMLElement {
       case "ports": mc.innerHTML = this._vPorts(); break;
     }
     this._bindActions(mc);
+    this._lnSchedule();
     // Counts toward the opt-in report only; the backend ignores it when off.
     if (this._view !== this._lastView) {
       this._lastView = this._view;
@@ -290,13 +422,21 @@ class UniFiUtopiaPanel extends HTMLElement {
         }
       });
     });
+    // Every local-only button in the panel goes through the approve-move dialog.
     mc.querySelectorAll("[data-localassign]").forEach(btn => {
-      btn.addEventListener("click", () => {
-        const mac = btn.dataset.mac; const cat = btn.dataset.localassign;
-        const nameInput = mc.querySelector(`#lname-${mac.replace(/:/g,"")}`);
-        this._assignLocal(mac, cat, nameInput ? nameInput.value : "");
-      });
+      btn.addEventListener("click", () => this._approveMove(btn.dataset.mac));
     });
+    mc.querySelectorAll("[data-lnputback]").forEach(btn => {
+      btn.addEventListener("click", () => this._putBack(btn.dataset.lnputback));
+    });
+    mc.querySelectorAll("[data-lncreaterule]").forEach(btn => {
+      btn.addEventListener("click", () => this._createRangeRule(mc));
+    });
+    mc.querySelectorAll("[data-lnexc]").forEach(cb => {
+      cb.addEventListener("change", () => { const ip = _esc(cb.dataset.lnexc); if (cb.checked) this._lnExcOff.delete(ip); else this._lnExcOff.add(ip); });
+    });
+    const cov = mc.querySelector("#lnCovered");
+    if (cov) cov.addEventListener("toggle", () => { this._lnCoveredOpen = cov.open; });
     mc.querySelectorAll("[data-localremove]").forEach(btn => {
       btn.addEventListener("click", () => { if(confirm(`Remove local-only assignment for ${btn.dataset.mac}?`)) this._removeLocal(btn.dataset.mac); });
     });
@@ -1411,26 +1551,129 @@ class UniFiUtopiaPanel extends HTMLElement {
     const assignArr = Object.entries(assignments);
     const catLabels = this._overview.category_labels || {};
     const catIcons = this._overview.category_icons || {};
+    const A = this._actionMode;
+    const rr = ln.range_rule;
+    const pd = ln.per_device || {};
+    const cr = ln.create_rule || {};
+    const cands = ln.candidates || [];
+    const movesBy = ln.moves || {};
+    const moves = Object.values(movesBy).sort((a, b) => this._lnTime(b.started) - this._lnTime(a.started));
+    const drift = ln.drift || [];
+    const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+    const hint = (t) => `<div style="font-size:10px;color:var(--secondary-text-color);margin-top:6px">${t}</div>`;
 
-    // Find devices that could be assigned (cameras, IoT, etc. that aren't already assigned)
-    const assignedMacs = new Set(Object.keys(assignments));
-    const candidates = (this._data.clients || []).filter(c => {
-      const cat = c.category || "unknown";
-      return !assignedMacs.has(c.mac.toLowerCase()) && cat !== "unknown" && c.state !== "quarantined";
-    });
+    // 1. Internet blocking: the range rule first, per-device rules as the fallback.
+    let blocking;
+    if (rr) {
+      const exc = rr.exceptions || [];
+      const cov = rr.covered || [];
+      const cs = { holding: ["ok", "blocked attempts"], quiet: ["ok", "quiet"], leaking: ["danger", "NOT contained"] };
+      blocking = `<div class="card">
+        <h2>Internet Blocking</h2>
+        <table class="info-table">
+          <tr><td>Range rule</td><td><strong>${rr.name || "—"}</strong>${rr.rule_index != null ? ` (${rr.source === "firewall_policy" ? "policy" : "rule"} ${rr.rule_index})` : ""}</td></tr>
+          <tr><td>Blocks</td><td><span class="mono">${rr.cidr || this._lcidr()}</span> from the internet</td></tr>
+          <tr><td>Exceptions</td><td>${exc.length ? exc.map(e => `${e.name || "—"} <span class="mono">${e.address || ""}</span>`).join("<br>") : "None"}</td></tr>
+        </table>
+        ${cov.length ? `<details id="lnCovered"${this._lnCoveredOpen ? " open" : ""}><summary><strong>${plural(cov.length, "device")} cut off</strong></summary>
+          <table class="data-table"><thead><tr><th>Name</th><th>IP</th><th>Category</th><th>Internet</th></tr></thead><tbody>
+            ${cov.map(c => { const b = cs[c.containment]; return `<tr>
+              <td>${c.name || `<span class="mono">${c.mac}</span>`}</td>
+              <td class="mono">${c.ip || "—"}</td>
+              <td>${c.category_label || "—"}</td>
+              <td>${b ? `<span class="badge ${b[0]}">${b[1]}</span>` : "—"}</td>
+            </tr>`; }).join("")}
+          </tbody></table></details>` : '<p style="margin-top:8px">No devices in that range right now.</p>'}
+        <p style="margin-top:6px;font-size:11px">Per-device rules (fallback): ${plural(pd.count || 0, "\"UB:\" rule")} for ${plural(pd.total || 0, "device")} Utopia assigned.</p>
+        <p style="margin-top:6px;font-size:11px;color:var(--secondary-text-color)">The range rule cuts off every device in ${rr.cidr || this._lcidr()}, whoever put it there. Per-device rules only cover devices Utopia assigned.</p>
+      </div>`;
+    } else {
+      const sug = cr.suggested_exceptions || [];
+      blocking = `<div class="card">
+        <h2>Internet Blocking</h2>
+        <table class="info-table">
+          <tr><td>Method</td><td>Per-device traffic rules on the controller</td></tr>
+          <tr><td>Status</td><td>${fw.blocked_count ? `<span class="badge ok">${fw.blocked_count}/${fw.total_devices} devices blocked</span>` : fw.total_devices ? '<span class="badge warn">Rules pending</span>' : '<span class="badge ok">No devices assigned yet</span>'}</td></tr>
+        </table>
+        ${fw.total_devices && fw.blocked_count < fw.total_devices ? '<button class="btn" data-ensureFw="1">Create Missing Rules</button>' : ""}
+        <p style="margin-top:6px;font-size:11px;color:var(--secondary-text-color)">No range rule blocks ${this._lcidr()}. Each device Utopia assigns gets its own "UB:" traffic rule. Other devices in ${this._lp()}.x can still reach the internet.</p>
+        ${cr.possible ? `<div class="ln-offer">
+          <h3 style="font-size:13px;margin-bottom:6px">Create a range rule</h3>
+          <p>Adds a rule on the controller that drops all of <span class="mono">${cr.cidr}</span> from the internet. Every device in that range is cut off, not only the ones Utopia assigned. Ticked devices get an accept rule above it and stay online.</p>
+          ${sug.map(s => `<label class="ln-check"><input type="checkbox" data-lnexc="${s.ip}"${this._lnExcOff.has(s.ip) ? "" : " checked"} /> ${s.name || "—"} <span class="mono">${s.ip}</span> <span class="conf">${s.reason || ""}</span></label>`).join("")}
+          ${A ? '<button class="btn btn-local" style="margin-top:8px" data-lncreaterule="1">Create range rule</button>' : hint("Enable Action Mode to create it")}
+        </div>` : ""}
+      </div>`;
+    }
+
+    // 2. Problem devices outside the local range.
+    const problems = `<div class="card">
+      <h2>Problem devices <span class="count">${cands.length}</span></h2>
+      <p class="subtitle">Devices outside ${this._lp()}.x that should be local only. Approving a move gives the device an address in ${this._lp()}.x.</p>
+      ${cands.length === 0 ? `<div class="empty">No problem devices outside ${this._lp()}.x.</div>` : cands.map(c => {
+        const busy = movesBy[c.mac] && LN_ACTIVE.includes(movesBy[c.mac].status);
+        return `<div class="device-card" style="padding:10px;margin-bottom:6px">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <strong>${c.name || c.mac}</strong>
+            <span class="mono">${c.ip || "—"}</span>
+            <span style="color:var(--secondary-text-color)">${c.vendor || "?"}</span>
+            <span class="badge ${c.category}">${c.category_icon || ""} ${c.category_label || ""}</span>
+            <span class="badge ${c.priority}">${c.priority} priority</span>
+          </div>
+          ${(c.reasons || []).length ? `<ul class="ln-list">${c.reasons.map(r => `<li>${r}</li>`).join("")}</ul>` : ""}
+          <div style="font-size:11px;margin-top:4px">Moves to <span class="mono">${c.target_ip || "—"}</span></div>
+          ${busy ? '<div style="margin-top:6px"><span class="badge warn">moving</span></div>'
+            : A ? `<div style="margin-top:6px"><button class="btn btn-local" data-localassign="${c.category || "iot"}" data-mac="${c.mac}">Approve move</button></div>`
+            : hint("Enable Action Mode to move")}
+        </div>`;
+      }).join("")}
+    </div>`;
+
+    // 3. Moves, newest first.
+    const ms = { moving: ["warn", "moving"], waiting: ["warn", "waiting"], done: ["ok", "done"], failed: ["danger", "failed"], putting_back: ["warn", "putting back"], put_back: ["", "put back"] };
+    const movesCard = moves.length ? `<div class="card">
+      <h2>Moves <span class="count">${moves.length}</span></h2>
+      ${moves.map(m => {
+        const st = ms[m.status] || ["", m.status || "?"];
+        const t = this._lnTime(m.started);
+        const u = m.unreachable;
+        const cb = m.contained_by && typeof m.contained_by === "object" ? m.contained_by.name : m.contained_by;
+        return `<div class="device-card" style="padding:10px;margin-bottom:6px">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <strong>${m.name || m.mac}</strong>
+            <span class="mono">${m.old_ip || "?"} → ${m.new_ip || "?"}</span>
+            <span class="badge ${st[0]}">${st[1]}</span>
+            ${t ? `<span class="conf">${new Date(t).toLocaleString()}</span>` : ""}
+          </div>
+          ${m.message ? `<div style="font-size:11px;margin-top:4px">${m.message}</div>` : ""}
+          ${m.status === "done" && cb ? `<div style="font-size:11px;margin-top:4px">Internet blocked by ${cb}</div>` : ""}
+          ${u ? `<div class="ln-alert"><strong>Can't reach it.</strong> Look for MAC <span class="mono">${u.mac || m.mac}</span>; it should be on <span class="mono">${u.expected_ip || m.new_ip || "?"}</span>.${u.how ? `<br>${u.how}` : ""}</div>` : ""}
+          ${m.status === "done" ? '<div style="font-size:11px;margin-top:4px"><strong>Update Blue Iris or any recorder to the new IP.</strong></div>' : ""}
+          ${A && m.can_put_back ? `<div style="margin-top:6px"><button class="btn btn-ignore" data-lnputback="${m.mac}">Put back</button></div>` : ""}
+        </div>`;
+      }).join("")}
+    </div>` : "";
+
+    // 4. Reservations where Utopia and the controller disagree.
+    const driftCard = drift.length ? `<div class="card warn-card">
+      <h2>Out of step with the controller <span class="count">${drift.length}</span></h2>
+      <p class="subtitle">Utopia's record and the controller disagree on these addresses. Utopia now follows the controller.</p>
+      <table class="data-table"><thead><tr><th>Device</th><th>Utopia had</th><th>Controller has</th></tr></thead><tbody>
+        ${drift.map(d => `<tr>
+          <td>${d.name ? `${d.name} ` : ""}<span class="mono">${d.mac}</span></td>
+          <td class="mono">${d.utopia_ip || "—"}</td>
+          <td class="mono">${d.controller_ip || "none"}</td>
+        </tr>`).join("")}
+      </tbody></table>
+    </div>` : "";
 
     return `<h1>🔒 Local-Only Network</h1>
       <p class="subtitle">Devices on ${this._lp()}.x have no internet access. They work locally only.</p>
 
-      <div class="card">
-        <h2>Internet Blocking</h2>
-        <table class="info-table">
-          <tr><td>Method</td><td>Per-device traffic rules on UCG Max</td></tr>
-          <tr><td>Status</td><td>${fw.blocked_count ? `<span class="badge ok">${fw.blocked_count}/${fw.total_devices} devices blocked</span>` : fw.total_devices ? '<span class="badge warn">Rules pending</span>' : '<span class="badge ok">No devices assigned yet</span>'}</td></tr>
-        </table>
-        ${fw.total_devices && fw.blocked_count < fw.total_devices ? '<button class="btn" data-ensureFw="1">Create Missing Rules</button>' : ""}
-        <p style="margin-top:6px;font-size:11px;color:var(--secondary-text-color)">When you assign a device to Local Only, a traffic rule is automatically created on the UCG Max blocking that device's MAC from the internet. No separate firewall setup needed.</p>
-      </div>
+      ${blocking}
+      ${problems}
+      ${movesCard}
+      ${driftCard}
 
       <div class="card">
         <h2>IP Range Allocation</h2>
@@ -1460,29 +1703,6 @@ class UniFiUtopiaPanel extends HTMLElement {
       </div>
 
       <div class="card">
-        <h2>Assign Device to Local-Only</h2>
-        <p class="subtitle">Pick a device and its category. An IP will be auto-assigned from the category range.</p>
-        ${candidates.length === 0 ? '<div class="empty">No unassigned devices available.</div>' : `
-          ${candidates.slice(0, 30).map(d => {
-            const mid = d.mac.replace(/:/g,'');
-            return `<div class="device-card" style="padding:10px;margin-bottom:6px">
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                <span class="mono" style="font-weight:600">${d.mac}</span>
-                <span>${d.name||d.hostname||'—'}</span>
-                <span style="color:var(--secondary-text-color)">${d.vendor||'?'}</span>
-                <span class="badge ${d.category}">${d.category_icon||''} ${d.category_label||''}</span>
-                <span class="mono" style="color:var(--secondary-text-color)">${d.ip||''}</span>
-              </div>
-              ${this._actionMode ? `<div style="display:flex;gap:4px;margin-top:6px;flex-wrap:wrap;align-items:center">
-                <input type="text" id="lname-${mid}" class="id-name" placeholder="Name (optional)" value="${d.name||''}" style="width:160px;padding:4px 6px;font-size:11px" />
-                <button class="btn btn-trust" data-localassign="${d.category||'iot'}" data-mac="${d.mac}">Assign as ${d.category_label||'IoT'}</button>
-              </div>` : '<div style="font-size:10px;color:var(--secondary-text-color);margin-top:4px">Enable Action Mode to assign</div>'}
-            </div>`;
-          }).join('')}
-        `}
-      </div>
-
-      <div class="card">
         <h2>Check IP Availability</h2>
         <div style="display:flex;gap:8px;align-items:center;margin-bottom:12px">
           <input type="text" id="checkIpInput" class="filter-input" placeholder="e.g. ${this._lp()}.35" style="width:200px;margin:0" />
@@ -1493,16 +1713,20 @@ class UniFiUtopiaPanel extends HTMLElement {
 
       <div class="card">
         <h2>Setup Guide</h2>
-        <p>This system manages the <strong>${this._lcidr()}</strong> subnet on your flat network.<br/>
-        Devices assigned here get a DHCP reservation in the ${this._lp()}.x range and a per-device traffic rule on the UCG Max that blocks their MAC address from reaching the internet.</p>
-        <p style="margin-top:8px"><strong>How it works:</strong></p>
+        <p>This system manages the <strong>${this._lcidr()}</strong> subnet on your flat network. Devices in ${this._lp()}.x are kept off the internet in one of two ways:</p>
+        <ol style="font-size:12px;padding-left:20px;margin-top:4px;line-height:1.8">
+          <li><strong>Range rule</strong>: one controller firewall rule drops all of ${this._lcidr()} from the internet. Accept rules above it (a NAS, say) keep chosen devices online.</li>
+          <li><strong>Per-device rules</strong> (fallback): a "UB: &lt;mac&gt; local-only" traffic rule for each device Utopia assigns.</li>
+        </ol>
+        <p style="margin-top:8px"><strong>How a move works:</strong></p>
         <ol style="font-size:12px;padding-left:20px;margin-top:4px;line-height:1.8">
           <li>Enable <strong>Action Mode</strong> in the sidebar</li>
-          <li>Find a device above and click <strong>"Assign"</strong></li>
-          <li>The device gets a reserved IP in its category range (e.g. cameras → .30-.50)</li>
-          <li>A traffic rule is created on the UCG Max blocking that device's internet</li>
-          <li>After the device renews its DHCP lease, it moves to the new IP</li>
+          <li>Under <strong>Problem devices</strong>, click <strong>Approve move</strong></li>
+          <li>Check the steps, enter the camera login if asked, and click <strong>Move</strong></li>
+          <li>The device gets a reserved IP in its category range (e.g. cameras → .30-.50); progress shows under <strong>Moves</strong></li>
+          <li>Update Blue Iris or any recorder to the new IP. Utopia doesn't change them.</li>
           <li>The device can still talk locally (RTSP, ONVIF, etc.) but cannot reach the internet</li>
+          <li><strong>Put back</strong> restores the old IP</li>
         </ol>
         <p style="margin-top:8px;font-size:11px;color:var(--secondary-text-color)">
           IP ranges are configurable. Default layout: cameras .30-.50, ESPHome .51-.70, lights .71-.90, speakers .91-.100, IoT .101-.120, streaming .121-.130, printers .131-.140, gaming .141-.150, crypto .151-.160, NAS .161-.170, HA .171-.180, networking .181-.190, computers .191-.210, phones .211-.220, tablets .221-.230.
@@ -1855,6 +2079,16 @@ h2{font-size:15px;font-weight:600;margin-bottom:10px}.subtitle{color:var(--secon
 .btn-port-block:hover{background:rgba(233,69,96,.3)}.btn-port-block:disabled{opacity:.5;cursor:default}
 .ip-link{color:var(--primary-color,#0f9b8e);text-decoration:none}.ip-link:hover{text-decoration:underline}
 .mono{font-family:"Consolas","Monaco",monospace;font-size:11px}
+.badge.warn{background:#f0a50033;color:#f0a500}.btn:disabled{opacity:.5;cursor:default}
+.ln-list{font-size:11px;padding-left:18px;margin-top:4px;line-height:1.6}
+.ln-offer{margin-top:12px;padding-top:10px;border-top:1px solid var(--divider-color,#2a2a4a)}
+.ln-check{display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:12px;padding:3px 0;cursor:pointer}
+.ln-alert{margin-top:6px;padding:8px;border-radius:6px;border:1px solid #e94560;background:rgba(233,69,96,.08);font-size:11px;line-height:1.5}
+details summary{cursor:pointer;font-size:12px;margin:10px 0 6px}
+.modal-back{position:fixed;inset:0;z-index:100;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;padding:16px}
+.modal{width:100%;max-width:460px;max-height:90vh;overflow-y:auto;background:var(--card-background-color,#16213e);color:var(--primary-text-color,#e0e0e0);border:1px solid var(--divider-color,#2a2a4a);border-radius:8px;padding:16px}
+.modal p{font-size:12px;line-height:1.5;color:var(--secondary-text-color,#ccc);margin:8px 0}.modal ol{font-size:12px;padding-left:20px;line-height:1.7}
+.modal-err{font-size:11px;color:#e94560}.modal-actions{display:flex;gap:6px;justify-content:flex-end;margin-top:12px}
 @media(max-width:768px){.shell{flex-direction:column}.sidebar{width:100%;min-width:100%;flex-direction:row;border-right:none;border-bottom:1px solid var(--divider-color,#2a2a4a)}.brand{display:none}.nav-items{display:flex;overflow-x:auto;padding:0}.nav-item{padding:8px 12px;border-left:none;border-bottom:3px solid transparent;white-space:nowrap}.nav-item.active{border-bottom-color:var(--primary-color,#0f9b8e)}.nav-item.sub{padding-left:12px}.nav-divider{display:none}.action-toggle{padding:6px 10px;display:flex;align-items:center;gap:6px}.toggle-hint{display:none}.device-body{grid-template-columns:1fr}.stat-grid{grid-template-columns:repeat(3,1fr)}}
 `;
 
