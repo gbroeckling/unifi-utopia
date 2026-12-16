@@ -39,13 +39,31 @@ def access_points(coordinator) -> dict[str, dict[str, Any]]:
     return out
 
 
+def devices_with(reg: Any, *, identifiers: set | None = None, connections: set | None = None) -> list:
+    """Devices with any of these identifiers or connections. Since Home Assistant 2026.10 they're unique only
+    within a config entry, so there can be several; before it, async_get_device found the one."""
+    get_all = getattr(reg, "async_get_devices", None)
+    if get_all is not None:
+        return get_all(identifiers=identifiers, connections=connections)
+    dev = reg.async_get_device(identifiers=identifiers, connections=connections)
+    return [dev] if dev is not None else []
+
+
+def only_entry(dev: Any, entry_id: str) -> bool:
+    """True if *entry_id* is the device's only config entry (Home Assistant 2026.10 gave each device one,
+    config_entry_id; a device merged across entries before that is a composite device)."""
+    if getattr(dev, "is_composite_device", None) is False:
+        return dev.config_entry_id == entry_id
+    return set(dev.config_entries) == {entry_id}
+
+
 def drop_old_connections(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """0.4.2 gave each access point's device its MAC as a connection, so Home Assistant's UniFi Network
     integration, added later, would merge its device into it. Taken off the devices only this integration has
     (nothing else about them changes); one 0.4.2 already merged with another integration's device stays as it is."""
     reg = dr.async_get(hass)
     for dev in dr.async_entries_for_config_entry(reg, entry.entry_id):
-        if (dev.connections and set(dev.config_entries) == {entry.entry_id}
+        if (dev.connections and only_entry(dev, entry.entry_id)
                 and any(i[0] == DOMAIN and i[1].startswith("ap:") for i in dev.identifiers)):
             reg.async_update_device(dev.id, new_connections=set())
 

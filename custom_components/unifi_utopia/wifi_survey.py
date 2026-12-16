@@ -666,8 +666,10 @@ class WifiSurvey:
         Wi-Fi signal sensor on its Home Assistant device, else a WLED's own /json/info. (None, None) when
         it doesn't say. Never UniFi's own figures: those are the access point's side."""
         try:
-            dev = dr.async_get(self.hass).async_get_device(connections={(dr.CONNECTION_NETWORK_MAC, mac)})
-            ents = er.async_entries_for_device(er.async_get(self.hass), dev.id) if dev is not None else []
+            from .access_points import devices_with  # noqa: PLC0415
+            ereg = er.async_get(self.hass)
+            devs = devices_with(dr.async_get(self.hass), connections={(dr.CONNECTION_NETWORK_MAC, mac)})
+            ents = [ent for dev in devs for ent in er.async_entries_for_device(ereg, dev.id)]
             for ent in ents:
                 if ent.platform in ("unifi", "unifi_utopia", "hacs"):
                     continue
@@ -716,12 +718,12 @@ class WifiSurvey:
         """{access point mac: the entity ids of its own Home Assistant device (access_points.py)}."""
         out: dict[str, list[str]] = {}
         try:
-            from .access_points import ap_identifier  # noqa: PLC0415
+            from .access_points import ap_identifier, devices_with  # noqa: PLC0415
             dreg, ereg = dr.async_get(self.hass), er.async_get(self.hass)
             for m in macs:
-                dev = dreg.async_get_device(identifiers={ap_identifier(m)})
-                if dev is not None:
-                    out[m] = sorted(e.entity_id for e in er.async_entries_for_device(ereg, dev.id))
+                devs = devices_with(dreg, identifiers={ap_identifier(m)})
+                if devs:
+                    out[m] = sorted(e.entity_id for e in er.async_entries_for_device(ereg, devs[0].id))
         except Exception:  # noqa: BLE001 - placement is a bonus; the estimate still stands
             _LOGGER.debug("Wi-Fi survey: access point devices not readable", exc_info=True)
         return out

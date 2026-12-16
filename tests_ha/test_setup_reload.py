@@ -37,6 +37,8 @@ from homeassistant.config_entries import ConfigEntryState  # noqa: E402
 from homeassistant.helpers import device_registry as dr  # noqa: E402
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed  # noqa: E402
 
+from custom_components.unifi_utopia.access_points import devices_with, only_entry  # noqa: E402
+
 DOMAIN = "unifi_utopia"
 AP = "02:00:00:00:00:a1"
 RECEIVER_BT = "02:00:00:00:00:12"     # a PadSpan receiver; its Wi-Fi address is its Bluetooth one minus 2
@@ -207,9 +209,9 @@ async def test_access_point_device_is_its_own(hass, padspan):
     entry = await set_up(hass)
 
     theirs = reg.async_get(theirs.id)
-    assert theirs.config_entries == {unifi.entry_id} and theirs.identifiers == {("unifi", AP)}
+    assert only_entry(theirs, unifi.entry_id) and theirs.identifiers == {("unifi", AP)}
     assert (theirs.manufacturer, theirs.model, theirs.sw_version) == ("Ubiquiti Networks", "U6 Pro", "6.6.77.15000")
-    ours = reg.async_get_device(identifiers={(DOMAIN, f"ap:{AP}")})
+    ours = next(iter(devices_with(reg, identifiers={(DOMAIN, f"ap:{AP}")})), None)
     assert ours is not None and ours.id != theirs.id and ours.connections == set()
     online = hass.states.get("binary_sensor.hallway_ap_online")
     assert online.state == "on" and "last_seen" not in online.attributes
@@ -236,7 +238,7 @@ async def test_access_point_device_from_042_loses_its_mac_connection(hass, padsp
     unifi.add_to_hass(hass)
     theirs = reg.async_get_or_create(config_entry_id=unifi.entry_id, connections={(dr.CONNECTION_NETWORK_MAC, AP)},
                                      identifiers={("unifi", AP)}, manufacturer="Ubiquiti Networks", model="U6 Pro")
-    assert theirs.id != mine.id and reg.async_get(mine.id).config_entries == {entry.entry_id}
+    assert theirs.id != mine.id and only_entry(reg.async_get(mine.id), entry.entry_id)
 
 
 async def test_replaced_access_point_device_can_be_deleted(hass, padspan, controller, freezer):
@@ -244,7 +246,7 @@ async def test_replaced_access_point_device_can_be_deleted(hass, padspan, contro
     from custom_components.unifi_utopia import async_remove_config_entry_device
 
     entry = await set_up(hass)
-    device = dr.async_get(hass).async_get_device(identifiers={(DOMAIN, f"ap:{AP}")})
+    device = devices_with(dr.async_get(hass), identifiers={(DOMAIN, f"ap:{AP}")})[0]
     assert await async_remove_config_entry_device(hass, entry, device) is False
 
     controller["devices"] = [access_point("02:00:00:00:00:b2")]       # replaced by another one
@@ -270,7 +272,7 @@ async def test_delete_not_offered_while_not_loaded(hass, padspan, controller):
     from custom_components.unifi_utopia import async_remove_config_entry_device
 
     entry = await set_up(hass)
-    device = dr.async_get(hass).async_get_device(identifiers={(DOMAIN, f"ap:{AP}")})
+    device = devices_with(dr.async_get(hass), identifiers={(DOMAIN, f"ap:{AP}")})[0]
     controller["devices"] = []                                         # gone from the controller, but...
     assert await hass.config_entries.async_unload(entry.entry_id)     # ... not loaded
     await hass.async_block_till_done()
