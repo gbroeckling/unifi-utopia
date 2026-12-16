@@ -35,6 +35,10 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
     _reg(ws_localnet_assign)
     _reg(ws_localnet_remove)
     _reg(ws_localnet_ensure_rule)
+    _reg(ws_localnet_plan)
+    _reg(ws_localnet_move)
+    _reg(ws_localnet_put_back)
+    _reg(ws_localnet_create_range_rule)
     _reg(ws_onvif_discover)
     _reg(ws_onvif_probe)
     _reg(ws_onvif_results)
@@ -955,14 +959,57 @@ async def ws_localnet_status(
         connection.send_result(msg["id"], {"error": "Local network manager not loaded"})
         return
 
-    fw_status = await local_net.get_firewall_status(entry["api"])
+    coord = entry["coordinator"]
+    data = coord.data
+    cut_off = lambda mac, ip: bool(coord.cut_off_by(mac, ip))  # noqa: E731
+    fw_status = await local_net.get_firewall_status(entry["api"], coord.range_rule, cut_off)
+    mover = entry.get("mover")
+    from .local_network import taken_ips
+    rr = coord.range_rule
+    taken = taken_ips(coord.users, data.clients if data else [], (rr or {}).get("exceptions", []))
+
+    range_rule = None
+    suggested = []
+    if data:
+        from .firewall_rules import blocking_rule
+        covered = []
+        for client in data.clients:
+            mac, ip = client.get("mac", "").lower(), client.get("ip", "")
+            rule = blocking_rule(coord.firewall, ip, mac, client.get("network_id", "")) if rr else None
+            if rule is not None and rule.id == rr["id"]:
+                e = data.enrich_client(client)
+                covered.append({"mac": mac, "name": e.get("name", ""), "ip": ip,
+                                "category_label": e.get("category_label", ""), "containment": e.get("containment")})
+            elif not rr and local_net.in_range(ip):
+                e = data.enrich_client(client)
+                if e.get("category") == "nas" or any(w in f"{e.get('name', '')} {e.get('vendor', '')}".lower()
+                                                     for w in ("unas", "synology", "qnap", "nas")):
+                    suggested.append({"ip": ip, "name": e.get("name") or mac,
+                                      "reason": "A NAS: its updates, and any cloud backup, need the internet"})
+        if rr:
+            covered.sort(key=lambda c: [int(x) for x in c["ip"].split(".")] if c["ip"].count(".") == 3 else [0])
+            range_rule = {k: rr[k] for k in ("name", "rule_index", "cidr", "source")}
+            range_rule["exceptions"] = [{k: e[k] for k in ("name", "address", "rule_index")} for e in rr["exceptions"]]
+            range_rule["covered"] = covered
 
     connection.send_result(msg["id"], {
         "assignments": local_net.assignments,
-        "ranges": local_net.get_range_info(),
+        "ranges": local_net.get_range_info(taken),
         "firewall": fw_status,
         "subnet": local_net.cidr,
         "prefix": local_net.subnet,
+        "range_rule": range_rule,
+        "create_rule": {
+            "possible": rr is None and not coord.zone_based and bool(data),
+            "cidr": local_net.cidr,
+            "suggested_exceptions": suggested,
+            "message": ("Your controller uses zone-based firewall policies. Add a policy there that blocks "
+                        f"{local_net.cidr} from the External zone." if rr is None and coord.zone_based else ""),
+        },
+        "per_device": {"count": fw_status.get("per_device_rules", 0), "total": len(local_net.assignments)},
+        "candidates": mover.candidates() if mover else [],
+        "moves": mover.public_moves() if mover else {},
+        "drift": local_net.drift,
     })
 
 
@@ -985,9 +1032,19 @@ async def ws_localnet_assign(
         connection.send_error(msg["id"], "not_ready", "Not loaded")
         return
 
+    # 0.4.4: the same approved move as the panel's dialog (device_move.py).
+    if entry.get("mover"):
+        result = await entry["mover"].start(msg["mac"])
+        if result.get("ok"):
+            result["ip"] = result.get("new_ip", "")
+        connection.send_result(msg["id"], result)
+        return
+    from .local_network import taken_ips
+    coord = entry["coordinator"]
     result = await entry["local_net"].assign_local_ip(
         entry["api"], msg["mac"], msg["category"], msg.get("name", ""),
         store=entry.get("store"),
+        taken=taken_ips(coord.users, coord.data.clients if coord.data else []),
     )
     if result.get("ok"):
         await entry["coordinator"].async_request_refresh()
@@ -1031,7 +1088,103 @@ async def ws_localnet_ensure_rule(
         connection.send_error(msg["id"], "not_ready", "Not loaded")
         return
 
-    result = await entry["local_net"].ensure_firewall_rule(entry["api"])
+    coord = entry["coordinator"]
+    result = await entry["local_net"].ensure_firewall_rule(
+        entry["api"], lambda mac, ip: bool(coord.cut_off_by(mac, ip)))
+    connection.send_result(msg["id"], result)
+
+
+def _mover(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> Any:
+    entry = _get_coordinator(hass)
+    if not entry or not entry.get("mover"):
+        connection.send_error(msg["id"], "not_ready", "Not loaded")
+        return None
+    return entry["mover"]
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {vol.Required("type"): "unifi_utopia/localnet_plan", vol.Required("mac"): str}
+)
+@websocket_api.async_response
+async def ws_localnet_plan(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+) -> None:
+    """What moving a device into the local-only range would do. Changes nothing."""
+    mover = _mover(hass, connection, msg)
+    if mover:
+        connection.send_result(msg["id"], await mover.plan(msg["mac"]))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "unifi_utopia/localnet_move",
+        vol.Required("mac"): str,
+        vol.Optional("username"): str,
+        vol.Optional("password"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_localnet_move(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+) -> None:
+    """Approve a move into the local-only range. A camera login given here is
+    saved in Home Assistant once the camera accepts it."""
+    mover = _mover(hass, connection, msg)
+    if mover:
+        connection.send_result(msg["id"], await mover.start(msg["mac"], msg.get("username"), msg.get("password")))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "unifi_utopia/localnet_put_back",
+        vol.Required("mac"): str,
+        vol.Optional("username"): str,
+        vol.Optional("password"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_localnet_put_back(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+) -> None:
+    """Undo a move: the old address, and any per-device rule the move made."""
+    mover = _mover(hass, connection, msg)
+    if mover:
+        connection.send_result(msg["id"], await mover.put_back(msg["mac"], msg.get("username"), msg.get("password")))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "unifi_utopia/localnet_create_range_rule",
+        vol.Optional("exceptions", default=[]): [str],
+    }
+)
+@websocket_api.async_response
+async def ws_localnet_create_range_rule(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+) -> None:
+    """Create the controller rule that cuts the local-only range off the
+    internet, with an accept above it for each exception address."""
+    entry = _get_coordinator(hass)
+    if not entry or not entry.get("local_net"):
+        connection.send_error(msg["id"], "not_ready", "Not loaded")
+        return
+    coord = entry["coordinator"]
+    if coord.zone_based:
+        connection.send_result(msg["id"], {"ok": False, "error": "Zone-based firewall: add the policy in UniFi Network."})
+        return
+    names = {}
+    for c in coord.data.clients if coord.data else []:
+        names[c.get("ip", "")] = coord.data.enrich_client(c).get("name", "")
+    exceptions = [{"ip": ip, "name": names.get(ip, "")} for ip in msg.get("exceptions", [])]
+    result = await entry["local_net"].create_range_rule(entry["api"], exceptions)
+    # Read the rules again now rather than in five minutes.
+    import time as _time
+    await coord._refresh_controller_config(_time.time(), coord.data.clients if coord.data else [], force=True)
+    await coord.async_request_refresh()
     connection.send_result(msg["id"], result)
 
 

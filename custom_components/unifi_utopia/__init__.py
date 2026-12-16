@@ -133,12 +133,24 @@ async def _do_setup(hass: HomeAssistant, entry: ConfigEntry) -> None:
         device_policy=data.get("new_device_policy", DEFAULT_DEVICE_POLICY),
     )
     coordinator.local_net = local_net
+    # Moving devices into the local-only range (device_move.py), with the
+    # camera logins it saves in Home Assistant's storage.
+    mover = None
+    if local_net is not None:
+        try:
+            from .device_move import Logins, Mover
+            logins = Logins(hass)
+            await logins.async_load()
+            mover = Mover(hass, api, local_net, coordinator, logins, onvif=onvif, scanner=scanner)
+            coordinator.mover = mover
+        except Exception:
+            _LOGGER.warning("Device mover failed to load", exc_info=True)
     await coordinator.async_config_entry_first_refresh()
 
     hass.data[DOMAIN][entry.entry_id] = {
         "api": api, "store": store, "coordinator": coordinator,
         "local_net": local_net, "scanner": scanner, "onvif": onvif,
-        "learned": learned, "report": report,
+        "learned": learned, "report": report, "mover": mover,
     }
 
     from .access_points import drop_old_connections
